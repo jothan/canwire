@@ -23,7 +23,6 @@ allow = [
     "GPL-3.0-or-later",
     "ISC",
     "MIT",
-    "MIT-0",
     "Unicode-3.0",
     "Zlib",
 ]
@@ -43,8 +42,8 @@ external-default-features = "allow"
 allow = []
 allow-workspace = false
 deny = [
-    # ring includes legacy OpenSSL/SSLeay terms incompatible with GPLv3
-    { name = "ring", reason = "Incompatible with GPL-3.0-or-later; use aws-lc-rs" },
+    # Pre-0.17.10 ring included legacy OpenSSL/SSLeay terms incompatible with GPLv3
+    { crate = "ring:<0.17.10", reason = "Pre-0.17.10 ring is incompatible with GPL-3.0-or-later; require >= 0.17.10" },
 ]
 skip = []
 skip-tree = []
