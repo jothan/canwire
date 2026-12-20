@@ -1,0 +1,34 @@
+# Install to /etc/systemd/system/canwire@.service
+# Enable an instance matching /etc/canwire/<name>.toml:
+#   sudo systemctl enable --now canwire@can0
+[Unit]
+Description=CANwire SocketCAN-over-QUIC bridge (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/canwire up /etc/canwire/%i.toml
+Restart=on-failure
+RestartSec=2s
+Environment=RUST_LOG=info
+
+# CAP_NET_ADMIN is only needed for create_interface = true, tx_queue_len,
+# or socket_priority >= 7; remove these two lines for fully unprivileged runs.
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_CAN AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -26,7 +26,9 @@ use tokio::task::JoinSet;
 use zerocopy::FromBytes as _;
 
 use crate::can::{CanTxCounters, RawCanFrame, StampedFrame};
-use crate::config::{Config, CongestionControl, Dscp, InterfaceConfig, RecvPolicy, SendMode};
+use crate::config::{
+    Config, CongestionControl, Dscp, InterfaceConfig, MatchedRule, PeerConfig, RecvPolicy, SendMode,
+};
 use crate::crypto::{CryptoError, build_quinn_client_config, build_quinn_server_config};
 use crate::wire::{
     DatagramBatcher, FlowDecision, FlowTracker, FrameHeader, HEADER_LEN, MAX_FD_DATA_LEN,
@@ -452,6 +454,7 @@ impl UnreliableRing {
 pub struct PeerHandle {
     conn: Connection,
     config: Arc<Config>,
+    peer_default: MatchedRule<'static>,
     stats: Arc<BridgeStats>,
     unreliable: Arc<UnreliableRing>,
     reliable_tx: mpsc::Sender<QueuedReliable>,
@@ -465,7 +468,9 @@ impl PeerHandle {
     ///   than blocking the CAN bus reader or building unbounded latency.
     pub fn enqueue(&self, stamped: StampedFrame) {
         let frame = stamped.frame;
-        let matched = self.config.match_rule(frame.is_extended(), frame.can_id);
+        let matched =
+            self.config
+                .match_rule_or(self.peer_default, frame.is_extended(), frame.can_id);
         let group_key = matched.group_mask.map_or(0, |mask| frame.can_id & mask);
 
         match matched.send_mode {
@@ -522,29 +527,43 @@ impl PeerHandle {
 pub fn create_peer_session<S: IncomingFrameSink>(
     conn: Connection,
     config: Arc<Config>,
+    peer: &PeerConfig,
     stats: Arc<BridgeStats>,
     sink: Arc<S>,
     shutdown: watch::Receiver<bool>,
-) -> (PeerHandle, impl Future<Output = ()> + Send) {
+) -> (PeerHandle, impl Future<Output = ()> + Send + use<S>) {
+    let peer_default = peer.default_rule();
     let unreliable = Arc::new(UnreliableRing::new(UNRELIABLE_TX_QUEUE_CAP));
     let (reliable_tx, reliable_rx) = mpsc::channel(RELIABLE_TX_INGRESS_CAP);
 
     let handle = PeerHandle {
         conn: conn.clone(),
         config: Arc::clone(&config),
+        peer_default,
         stats: Arc::clone(&stats),
         unreliable: Arc::clone(&unreliable),
         reliable_tx,
     };
 
-    let runner = run_peer_connection(conn, config, stats, sink, unreliable, reliable_rx, shutdown);
+    let runner = run_peer_connection(
+        conn,
+        config,
+        peer_default,
+        stats,
+        sink,
+        unreliable,
+        reliable_rx,
+        shutdown,
+    );
 
     (handle, runner)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_peer_connection<S: IncomingFrameSink>(
     conn: Connection,
     config: Arc<Config>,
+    peer_default: MatchedRule<'static>,
     stats: Arc<BridgeStats>,
     sink: Arc<S>,
     unreliable: Arc<UnreliableRing>,
@@ -576,6 +595,7 @@ async fn run_peer_connection<S: IncomingFrameSink>(
     tasks.spawn(run_datagram_rx(
         conn.clone(),
         Arc::clone(&config),
+        peer_default,
         Arc::clone(&tracker),
         Arc::clone(&stats),
         Arc::clone(&sink),
@@ -585,6 +605,7 @@ async fn run_peer_connection<S: IncomingFrameSink>(
     tasks.spawn(run_stream_accept_rx(
         conn.clone(),
         Arc::clone(&config),
+        peer_default,
         Arc::clone(&tracker),
         Arc::clone(&stats),
         sink,
@@ -844,6 +865,7 @@ async fn run_reliable_flow_writer(
 async fn run_datagram_rx<S: IncomingFrameSink>(
     conn: Connection,
     config: Arc<Config>,
+    peer_default: MatchedRule<'static>,
     tracker: Arc<Mutex<FlowTracker>>,
     stats: Arc<BridgeStats>,
     sink: Arc<S>,
@@ -870,7 +892,8 @@ async fn run_datagram_rx<S: IncomingFrameSink>(
 
         let now = Instant::now();
         for wire in frames {
-            if let Some(incoming) = apply_recv_policy(&wire, false, now, &config, &tracker, &stats)
+            if let Some(incoming) =
+                apply_recv_policy(&wire, false, now, &config, peer_default, &tracker, &stats)
             {
                 stats
                     .quic_rx_unreliable_frames
@@ -884,6 +907,7 @@ async fn run_datagram_rx<S: IncomingFrameSink>(
 async fn run_stream_accept_rx<S: IncomingFrameSink>(
     conn: Connection,
     config: Arc<Config>,
+    peer_default: MatchedRule<'static>,
     tracker: Arc<Mutex<FlowTracker>>,
     stats: Arc<BridgeStats>,
     sink: Arc<S>,
@@ -897,6 +921,7 @@ async fn run_stream_accept_rx<S: IncomingFrameSink>(
                     conn.clone(),
                     stream,
                     Arc::clone(&config),
+                    peer_default,
                     Arc::clone(&tracker),
                     Arc::clone(&stats),
                     Arc::clone(&sink),
@@ -914,6 +939,7 @@ async fn run_stream_reader<S: IncomingFrameSink>(
     conn: Connection,
     mut stream: RecvStream,
     config: Arc<Config>,
+    peer_default: MatchedRule<'static>,
     tracker: Arc<Mutex<FlowTracker>>,
     stats: Arc<BridgeStats>,
     sink: Arc<S>,
@@ -988,7 +1014,9 @@ async fn run_stream_reader<S: IncomingFrameSink>(
         };
 
         let now = Instant::now();
-        if let Some(incoming) = apply_recv_policy(&wire, true, now, &config, &tracker, &stats) {
+        if let Some(incoming) =
+            apply_recv_policy(&wire, true, now, &config, peer_default, &tracker, &stats)
+        {
             stats
                 .quic_rx_reliable_frames
                 .fetch_add(1, Ordering::Relaxed);
@@ -1002,11 +1030,12 @@ fn apply_recv_policy(
     reliable: bool,
     now: Instant,
     config: &Config,
+    peer_default: MatchedRule<'static>,
     tracker: &Mutex<FlowTracker>,
     stats: &BridgeStats,
 ) -> Option<IncomingFrame> {
     let raw = RawCanFrame::from_wire(wire).ok()?;
-    let matched = config.match_rule(raw.is_extended(), raw.can_id);
+    let matched = config.match_rule_or(peer_default, raw.is_extended(), raw.can_id);
 
     if matched.recv_policy == RecvPolicy::DropOld {
         let decision = {

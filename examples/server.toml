@@ -1,0 +1,51 @@
+# CANwire server configuration example (/etc/canwire/can0.toml)
+# Protect private_key with: chmod 600 /etc/canwire/can0.toml
+
+[interface]
+mode = "server"
+interface = "can0"
+private_key = "<SERVER_PRIVATE_KEY>"
+tx_queue_len = 128
+dscp = "EF"
+
+# Optional overrides (shown values are the built-in defaults):
+# listen_addrs = ["0.0.0.0", "::"]
+# listen_port = 51821
+# idle_timeout_ms = 5000
+# keep_alive_ms = 1000
+# max_ack_delay_ms = 2
+# congestion_control = "bbr"
+# socket_priority = 6
+# stats_interval_secs = 60
+
+# Authorized clients (strict RFC 7250 raw Ed25519 public key pinning).
+# Each peer can override fallback defaults for frames not matching any [[rule]]
+# (built-in defaults: send_mode = "reliable", recv_policy = "pass", priority = 0).
+[[peer]]
+name = "controller"
+public_key = "<CONTROLLER_PUBLIC_KEY>"
+priority = 20
+
+[[peer]]
+name = "monitor"
+public_key = "<MONITOR_PUBLIC_KEY>"
+
+# Rules are evaluated top-to-bottom (first match wins).
+# Rule defaults: send_mode = "reliable", recv_policy = "pass", priority = 0.
+
+# 11-bit standard CAN frames: high-priority reliable stream
+[[rule]]
+match = "std:*"
+priority = 100
+
+# 29-bit extended telemetry range: unreliable datagrams, drop stale frames
+[[rule]]
+match = "ext:0x1FF00000/0x1FFF0000"
+send_mode = "unreliable"
+recv_policy = "drop-old"
+max_age_ms = 20
+
+# 29-bit extended diagnostic logs: isolated reliable stream, lowest priority
+[[rule]]
+match = "ext:0x1FF10000/0x1FFF0000"
+priority = 0

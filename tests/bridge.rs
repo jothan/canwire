@@ -9,8 +9,10 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
 
-use canwire::can::{MemoryCanBus, MemoryCanEndpoint, RawCanFrame, StampedFrame};
-use canwire::client::run_client_with_bus;
+use canwire::can::{
+    MemoryCanBus, MemoryCanEndpoint, RawCanFrame, SocketCanBus, StampedFrame, prepare_interface,
+};
+use canwire::client::{run_client, run_client_with_bus};
 use canwire::config::Config;
 use canwire::crypto::{PrivateKey, PublicKey};
 use canwire::server::BoundServer;
@@ -555,6 +557,7 @@ max_age_ms = 20
     let (_srv_handle, srv_runner) = create_peer_session(
         srv_conn,
         Arc::clone(&server_cfg),
+        &server_cfg.peers[0],
         Arc::clone(&srv_stats),
         Arc::new(ChannelSink(srv_rx_tx)),
         stop_rx.clone(),
@@ -562,6 +565,7 @@ max_age_ms = 20
     let (cli_handle, cli_runner) = create_peer_session(
         cli_conn.clone(),
         Arc::clone(&client_cfg),
+        &client_cfg.peers[0],
         Arc::clone(&cli_stats),
         Arc::new(ChannelSink(cli_rx_tx)),
         stop_rx,
@@ -614,4 +618,326 @@ max_age_ms = 20
     stop_tx.send(true).unwrap();
     cli_task.await.unwrap();
     srv_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn per_peer_defaults_apply_without_rules() {
+    let server_sk = PrivateKey::generate().unwrap();
+    let reliable_sk = PrivateKey::generate().unwrap();
+    let unreliable_sk = PrivateKey::generate().unwrap();
+
+    // Zero [[rule]] sections: Peer A uses built-in reliable/pass defaults,
+    // while Peer B overrides send_mode = "unreliable" per-peer.
+    let server_cfg = Config::parse_str(&format!(
+        r#"
+[interface]
+mode = "server"
+interface = "can0"
+listen_addrs = ["127.0.0.1"]
+listen_port = 0
+private_key = "{}"
+
+[[peer]]
+name = "reliable-peer"
+public_key = "{}"
+
+[[peer]]
+name = "unreliable-peer"
+public_key = "{}"
+send_mode = "unreliable"
+recv_policy = "drop-old"
+"#,
+        server_sk.to_base64().as_str(),
+        reliable_sk.public_key().to_base64(),
+        unreliable_sk.public_key().to_base64(),
+    ))
+    .unwrap();
+
+    let (srv_bus, srv_ep) = MemoryCanBus::pair(64);
+    let srv_stats = Arc::new(BridgeStats::default());
+    let bound = BoundServer::bind(server_cfg, srv_bus, Arc::clone(&srv_stats)).unwrap();
+    let srv_addr = bound.local_addrs()[0];
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let srv_task = tokio::spawn(bound.run(stop_rx.clone()));
+
+    let (bus_a, mut ep_a) = MemoryCanBus::pair(64);
+    let stats_a = Arc::new(BridgeStats::default());
+    let task_a = tokio::spawn(run_client_with_bus(
+        make_client_config(&reliable_sk, &server_sk.public_key(), srv_addr, ""),
+        bus_a,
+        Arc::clone(&stats_a),
+        stop_rx.clone(),
+    ));
+
+    let (bus_b, mut ep_b) = MemoryCanBus::pair(64);
+    let stats_b = Arc::new(BridgeStats::default());
+    let task_b = tokio::spawn(run_client_with_bus(
+        make_client_config(&unreliable_sk, &server_sk.public_key(), srv_addr, ""),
+        bus_b,
+        Arc::clone(&stats_b),
+        stop_rx.clone(),
+    ));
+
+    // Wait until both clients receive a broadcast frame from the server bus
+    let frame = RawCanFrame::new_data(0x123, false, &[0x42]).unwrap();
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    let mut got_a = false;
+    let mut got_b = false;
+    while !(got_a && got_b) {
+        srv_ep
+            .tx_to_bus
+            .send(StampedFrame::now(frame))
+            .await
+            .unwrap();
+        if !got_a
+            && matches!(
+                tokio::time::timeout(Duration::from_millis(80), ep_a.rx_from_bus.recv()).await,
+                Ok(Some(f)) if f == frame
+            )
+        {
+            got_a = true;
+        }
+        if !got_b
+            && matches!(
+                tokio::time::timeout(Duration::from_millis(80), ep_b.rx_from_bus.recv()).await,
+                Ok(Some(f)) if f == frame
+            )
+        {
+            got_b = true;
+        }
+        assert!(Instant::now() < deadline, "clients failed to receive frame");
+    }
+
+    // Peer A received via reliable stream; Peer B received via unreliable datagram
+    assert!(stats_a.quic_rx_reliable_frames.load(Ordering::Relaxed) >= 1);
+    assert_eq!(stats_a.quic_rx_unreliable_frames.load(Ordering::Relaxed), 0);
+    assert!(stats_b.quic_rx_unreliable_frames.load(Ordering::Relaxed) >= 1);
+    assert_eq!(stats_b.quic_rx_reliable_frames.load(Ordering::Relaxed), 0);
+
+    stop_tx.send(true).unwrap();
+    task_a.await.unwrap().unwrap();
+    task_b.await.unwrap().unwrap();
+    srv_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires CAP_NET_ADMIN and vcan kernel module (run inside: unshare -U -r -n -- sh -c 'ip link set lo up && cargo test --test bridge live_vcan -- --ignored')"]
+async fn live_vcan_end_to_end_bridging() {
+    use socketcan::SocketOptions as _;
+    use socketcan::tokio::CanSocket;
+
+    let server_sk = PrivateKey::generate().unwrap();
+    let client_sk = PrivateKey::generate().unwrap();
+
+    let rules = r#"
+[[rule]]
+match = "std:*"
+send_mode = "reliable"
+recv_policy = "pass"
+priority = 100
+
+[[rule]]
+match = "ext:0x1FF00000/0x1FFF0000"
+send_mode = "unreliable"
+recv_policy = "drop-old"
+max_age_ms = 200
+priority = 10
+
+[[rule]]
+match = "*"
+send_mode = "reliable"
+recv_policy = "pass"
+"#;
+
+    // Pre-create server-side vcan via prepare_interface (simulating pre-existing can0),
+    // then verify server-mode prepare_interface applies tx_queue_len.
+    let precreate_cfg = Config::parse_str(&format!(
+        r#"
+[interface]
+mode = "client"
+interface = "vcan_srv"
+create_interface = true
+private_key = "{}"
+
+[[peer]]
+public_key = "{}"
+endpoint = "127.0.0.1:51821"
+"#,
+        server_sk.to_base64().as_str(),
+        client_sk.public_key().to_base64(),
+    ))
+    .unwrap();
+    prepare_interface(&precreate_cfg.interface)
+        .await
+        .expect("failed to create vcan_srv (requires CAP_NET_ADMIN + vcan module)");
+
+    let server_cfg = Config::parse_str(&format!(
+        r#"
+[interface]
+mode = "server"
+interface = "vcan_srv"
+tx_queue_len = 128
+listen_addrs = ["127.0.0.1"]
+listen_port = 0
+private_key = "{}"
+idle_timeout_ms = 2000
+keep_alive_ms = 500
+max_ack_delay_ms = 2
+
+[[peer]]
+name = "vcan-client"
+public_key = "{}"
+{}
+"#,
+        server_sk.to_base64().as_str(),
+        client_sk.public_key().to_base64(),
+        rules,
+    ))
+    .unwrap();
+
+    prepare_interface(&server_cfg.interface).await.unwrap();
+    let server_bus = SocketCanBus::open("vcan_srv").unwrap();
+    let server_stats = Arc::new(BridgeStats::default());
+    let bound_server =
+        BoundServer::bind(server_cfg, server_bus, Arc::clone(&server_stats)).unwrap();
+    let server_addr = bound_server.local_addrs()[0];
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(bound_server.run(shutdown_rx.clone()));
+
+    // Client runs the real production path including create_interface = true + tx_queue_len = 128
+    let client_cfg = Config::parse_str(&format!(
+        r#"
+[interface]
+mode = "client"
+interface = "vcan_cli"
+create_interface = true
+tx_queue_len = 128
+private_key = "{}"
+idle_timeout_ms = 2000
+keep_alive_ms = 500
+max_ack_delay_ms = 2
+
+[[peer]]
+public_key = "{}"
+endpoint = "{}"
+{}
+"#,
+        client_sk.to_base64().as_str(),
+        server_sk.public_key().to_base64(),
+        server_addr,
+        rules,
+    ))
+    .unwrap();
+
+    let client_stats = Arc::new(BridgeStats::default());
+    let client_task = tokio::spawn(run_client(
+        client_cfg,
+        Arc::clone(&client_stats),
+        shutdown_rx.clone(),
+    ));
+
+    // Wait for client's prepare_interface to create vcan_cli and attach external sockets
+    let srv_ext = CanSocket::open("vcan_srv").unwrap();
+    srv_ext.set_recv_own_msgs(false).unwrap();
+
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    let cli_ext = loop {
+        match CanSocket::open("vcan_cli") {
+            Ok(sock) => {
+                sock.set_recv_own_msgs(false).unwrap();
+                break sock;
+            }
+            Err(_) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(err) => panic!("client did not create vcan_cli in time: {err}"),
+        }
+    };
+
+    // Probe until handshake completes
+    let probe = RawCanFrame::new_data(0x100, false, &[0xCA, 0xFE]).unwrap();
+    let probe_can = probe.to_socketcan().unwrap().unwrap();
+    loop {
+        cli_ext.write_frame(probe_can).await.unwrap();
+        if let Ok(Ok(got)) =
+            tokio::time::timeout(Duration::from_millis(100), srv_ext.read_frame()).await
+            && RawCanFrame::from_socketcan(&got).unwrap() == Some(probe)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "live vcan handshake timed out");
+    }
+
+    // Drain any extra probe frames
+    while srv_ext.try_read_frame().is_ok() {}
+    while cli_ext.try_read_frame().is_ok() {}
+
+    // Client -> Server: standard reliable data + RTR
+    let std_frame = RawCanFrame::new_data(0x234, false, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+    let rtr_frame = RawCanFrame::new_remote(0x235, false, 4).unwrap();
+    cli_ext
+        .write_frame(std_frame.to_socketcan().unwrap().unwrap())
+        .await
+        .unwrap();
+    cli_ext
+        .write_frame(rtr_frame.to_socketcan().unwrap().unwrap())
+        .await
+        .unwrap();
+
+    let got1 = tokio::time::timeout(TEST_TIMEOUT, srv_ext.read_frame())
+        .await
+        .unwrap()
+        .unwrap();
+    let got2 = tokio::time::timeout(TEST_TIMEOUT, srv_ext.read_frame())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(RawCanFrame::from_socketcan(&got1).unwrap(), Some(std_frame));
+    assert_eq!(RawCanFrame::from_socketcan(&got2).unwrap(), Some(rtr_frame));
+
+    // Verify no self-echo back to vcan_cli
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), cli_ext.read_frame())
+            .await
+            .is_err(),
+        "unexpected echo back to vcan_cli"
+    );
+
+    // Server -> Client: extended unreliable datagram frame
+    let ext_frame = RawCanFrame::new_data(0x1FF0_1234, true, &[0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
+    srv_ext
+        .write_frame(ext_frame.to_socketcan().unwrap().unwrap())
+        .await
+        .unwrap();
+
+    let got_ext = tokio::time::timeout(TEST_TIMEOUT, cli_ext.read_frame())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        RawCanFrame::from_socketcan(&got_ext).unwrap(),
+        Some(ext_frame)
+    );
+
+    // Verify no self-echo back to vcan_srv
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), srv_ext.read_frame())
+            .await
+            .is_err(),
+        "unexpected echo back to vcan_srv"
+    );
+
+    assert!(server_stats.quic_tx_datagrams.load(Ordering::Relaxed) >= 1);
+    assert!(
+        client_stats
+            .quic_rx_unreliable_frames
+            .load(Ordering::Relaxed)
+            >= 1
+    );
+
+    shutdown_tx.send(true).unwrap();
+    client_task.await.unwrap().unwrap();
+    server_task.await.unwrap().unwrap();
 }

@@ -59,7 +59,6 @@ pub struct BoundServer<B: CanBus> {
     bus: Arc<B>,
     stats: Arc<BridgeStats>,
     endpoints: Vec<Endpoint>,
-    peer_names: Arc<HashMap<PublicKey, String>>,
 }
 
 impl<B: CanBus> BoundServer<B> {
@@ -84,18 +83,11 @@ impl<B: CanBus> BoundServer<B> {
             endpoints.push(ep);
         }
 
-        let peer_names: HashMap<PublicKey, String> = config
-            .peers
-            .iter()
-            .filter_map(|p| p.name.as_ref().map(|n| (p.public_key, n.clone())))
-            .collect();
-
         Ok(Self {
             config: Arc::new(config),
             bus: Arc::new(bus),
             stats,
             endpoints,
-            peer_names: Arc::new(peer_names),
         })
     }
 
@@ -136,7 +128,6 @@ impl<B: CanBus> BoundServer<B> {
                 Arc::clone(&self.config),
                 Arc::clone(&self.stats),
                 Arc::clone(&sessions),
-                Arc::clone(&self.peer_names),
                 Arc::clone(&next_session_id),
                 can_tx_sender.clone(),
                 shutdown.clone(),
@@ -284,13 +275,11 @@ async fn run_can_tx_loop<B: CanBus>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_accept_loop(
     endpoint: Endpoint,
     config: Arc<Config>,
     stats: Arc<BridgeStats>,
     sessions: SessionTable,
-    peer_names: Arc<HashMap<PublicKey, String>>,
     next_session_id: Arc<AtomicU64>,
     can_tx: mpsc::Sender<IncomingFrame>,
     mut shutdown: watch::Receiver<bool>,
@@ -310,7 +299,6 @@ async fn run_accept_loop(
                     Arc::clone(&config),
                     Arc::clone(&stats),
                     Arc::clone(&sessions),
-                    Arc::clone(&peer_names),
                     Arc::clone(&next_session_id),
                     can_tx.clone(),
                     shutdown.clone(),
@@ -323,13 +311,11 @@ async fn run_accept_loop(
     while client_tasks.join_next().await.is_some() {}
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_incoming_client(
     incoming: Incoming,
     config: Arc<Config>,
     stats: Arc<BridgeStats>,
     sessions: SessionTable,
-    peer_names: Arc<HashMap<PublicKey, String>>,
     next_session_id: Arc<AtomicU64>,
     can_tx: mpsc::Sender<IncomingFrame>,
     shutdown: watch::Receiver<bool>,
@@ -352,10 +338,13 @@ async fn handle_incoming_client(
         }
     };
 
-    let peer_label = peer_names
-        .get(&peer_pk)
-        .cloned()
-        .unwrap_or_else(|| peer_pk.to_base64());
+    let Some(peer_cfg) = config.peer_by_key(&peer_pk).cloned() else {
+        tracing::warn!(%remote, peer = %peer_pk, "authenticated peer not found in config");
+        conn.close(CLOSE_CODE_SHUTDOWN, b"unknown peer");
+        return;
+    };
+
+    let peer_label = peer_cfg.name.clone().unwrap_or_else(|| peer_pk.to_base64());
 
     let session_id = next_session_id.fetch_add(1, Ordering::Relaxed);
     let sink = Arc::new(ServerPeerSink {
@@ -365,7 +354,8 @@ async fn handle_incoming_client(
         stats: Arc::clone(&stats),
     });
 
-    let (handle, runner) = create_peer_session(conn.clone(), config, stats, sink, shutdown);
+    let (handle, runner) =
+        create_peer_session(conn.clone(), config, &peer_cfg, stats, sink, shutdown);
 
     // Register session, replacing any stale connection from the same peer public key
     let superseded = {

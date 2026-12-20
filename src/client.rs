@@ -189,6 +189,7 @@ pub async fn run_client_with_bus<B: CanBus>(
         let (handle, runner) = create_peer_session(
             conn.clone(),
             Arc::clone(&config),
+            &config.peers[0],
             Arc::clone(&stats),
             Arc::clone(&sink),
             session_stop_rx,
