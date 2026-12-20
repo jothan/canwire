@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Format, Clippy, Tests & SPDX
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check SPDX headers
+        run: |
+          missing=0
+          for f in $(git ls-files '*.rs'); do
+            if ! grep -q 'SPDX-License-Identifier: GPL-3.0-or-later' "$f" || ! grep -q 'SPDX-FileCopyrightText:' "$f"; then
+              echo "Missing SPDX header: $f"
+              missing=1
+            fi
+          done
+          test "$missing" -eq 0
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test --all-targets
+
+  build-musl:
+    name: Build (${{ matrix.arch }}, static musl + jemalloc)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: linux-amd64
+            target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+            jemalloc_lg_page: ""
+          - arch: linux-arm64
+            target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            jemalloc_lg_page: "16"
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install musl toolchain & build tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools cmake make
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build static canwire binary
+        env:
+          CC: musl-gcc
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          if [ -n "${{ matrix.jemalloc_lg_page }}" ]; then
+            export JEMALLOC_SYS_WITH_LG_PAGE="${{ matrix.jemalloc_lg_page }}"
+          fi
+          mkdir -p dist
+          cargo build --release --target "${{ matrix.target }}"
+          cp "target/${{ matrix.target }}/release/canwire" "dist/canwire-${{ matrix.arch }}"
+          file "dist/canwire-${{ matrix.arch }}"
+          ! readelf -l "dist/canwire-${{ matrix.arch }}" | grep -q INTERP
+          (cd dist && sha256sum "canwire-${{ matrix.arch }}" > "canwire-${{ matrix.arch }}.sha256")
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: canwire-${{ matrix.arch }}
+          path: dist/
+          retention-days: 7
+          if-no-files-found: error
+
+  deny:
+    name: Cargo Deny (Licenses, Advisories, Bans, Sources)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: false
+      - uses: taiki-e/install-action@cargo-deny
+      - run: cargo deny check
+
+  audit:
+    name: Cargo Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: false
+      - uses: taiki-e/install-action@cargo-audit
+      - run: cargo audit
