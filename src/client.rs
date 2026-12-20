@@ -13,6 +13,7 @@ use backon::{BackoffBuilder as _, ExponentialBuilder};
 use quinn::{ClientConfig, Connection, Endpoint};
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 
 use crate::can::{CanBus, CanError, SocketCanBus, prepare_interface};
 use crate::config::{Config, EndpointAddr, Mode};
@@ -43,6 +44,9 @@ const RECONNECT_BACKOFF: ExponentialBuilder = ExponentialBuilder::new()
 
 /// Maximum time to wait for QUIC endpoint cleanup on disconnect/shutdown.
 const ENDPOINT_IDLE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// RFC 8305 Happy Eyeballs connection attempt stagger delay between addresses.
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 
 /// Fixed SNI server name used with RFC 7250 raw public key pinning.
 const QUIC_SERVER_NAME: &str = "canwire";
@@ -145,7 +149,6 @@ pub async fn run_client_with_bus<B: CanBus>(
     let connect_timeout =
         Duration::from_millis(config.interface.idle_timeout_ms.get()).max(Duration::from_secs(2));
     let mut backoff = RECONNECT_BACKOFF.build();
-    let mut addr_cursor: usize = 0;
     let mut fatal_err = None;
 
     loop {
@@ -159,7 +162,6 @@ pub async fn run_client_with_bus<B: CanBus>(
 
         let (quic_endpoint, conn, target) = match attempt_connect(
             &endpoint_addr,
-            &mut addr_cursor,
             &client_cfg,
             &config,
             connect_timeout,
@@ -267,11 +269,37 @@ enum ConnectAttempt {
     Shutdown,
 }
 
+struct CloseOnDrop(Option<Endpoint>);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        if let Some(ep) = self.0.take() {
+            ep.close(CLOSE_CODE_SHUTDOWN, b"cancelled");
+        }
+    }
+}
+
+/// Interleave IPv6 and IPv4 addresses (IPv6 first, deduplicated) per RFC 8305 §4.
+fn interleave_addrs(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let (mut v6, mut v4) = (Vec::new(), Vec::new());
+    for addr in addrs {
+        let list = if addr.is_ipv6() { &mut v6 } else { &mut v4 };
+        if !list.contains(&addr) {
+            list.push(addr);
+        }
+    }
+    let mut out = Vec::with_capacity(v6.len() + v4.len());
+    for i in 0..v6.len().max(v4.len()) {
+        out.extend(v6.get(i).copied());
+        out.extend(v4.get(i).copied());
+    }
+    out
+}
+
 async fn attempt_connect(
     endpoint_addr: &EndpointAddr,
-    addr_cursor: &mut usize,
     client_cfg: &ClientConfig,
-    config: &Config,
+    config: &Arc<Config>,
     connect_timeout: Duration,
     shutdown: &mut watch::Receiver<bool>,
 ) -> ConnectAttempt {
@@ -281,7 +309,7 @@ async fn attempt_connect(
     };
 
     let candidates = match resolved {
-        Ok(Ok(addrs)) if !addrs.is_empty() => addrs,
+        Ok(Ok(addrs)) if !addrs.is_empty() => interleave_addrs(addrs),
         Ok(Ok(_)) => {
             tracing::warn!(endpoint = %endpoint_addr, "endpoint resolved to no addresses");
             return ConnectAttempt::Retry;
@@ -296,68 +324,103 @@ async fn attempt_connect(
         }
     };
 
-    let target = candidates[*addr_cursor % candidates.len()];
-    *addr_cursor = addr_cursor.wrapping_add(1);
-
-    let local_bind = match target {
-        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-    };
-
-    let endpoint = match make_quinn_endpoint(
-        local_bind,
-        None,
-        config.interface.dscp,
-        config.interface.socket_priority,
-    ) {
-        Ok(ep) => ep,
-        Err(err) => {
-            tracing::warn!(%target, error = %err, "failed to bind local UDP socket");
-            return ConnectAttempt::Retry;
-        }
-    };
-
     tracing::info!(
         endpoint = %endpoint_addr,
-        remote = %target,
+        candidates = candidates.len(),
         interface = %config.interface.interface,
         "connecting to server"
     );
 
-    let connecting = match endpoint.connect_with(client_cfg.clone(), target, QUIC_SERVER_NAME) {
-        Ok(c) => c,
-        Err(err) => {
-            tracing::warn!(remote = %target, error = %err, "failed to initiate QUIC connect");
-            endpoint.close(CLOSE_CODE_SHUTDOWN, b"connect failed");
-            return ConnectAttempt::Retry;
+    connect_happy_eyeballs(
+        candidates,
+        client_cfg,
+        config,
+        connect_timeout,
+        HAPPY_EYEBALLS_DELAY,
+        shutdown,
+    )
+    .await
+}
+
+async fn connect_happy_eyeballs(
+    candidates: Vec<SocketAddr>,
+    client_cfg: &ClientConfig,
+    config: &Arc<Config>,
+    connect_timeout: Duration,
+    stagger: Duration,
+    shutdown: &mut watch::Receiver<bool>,
+) -> ConnectAttempt {
+    let deadline = tokio::time::Instant::now() + connect_timeout;
+    let mut remaining = candidates.into_iter();
+    let mut in_flight = JoinSet::new();
+    let mut next_launch = Some(tokio::time::Instant::now());
+
+    let outcome = loop {
+        tokio::select! {
+            _ = shutdown.wait_for(|&stop| stop) => break ConnectAttempt::Shutdown,
+            () = tokio::time::sleep_until(deadline) => {
+                tracing::warn!("QUIC connect timed out");
+                break ConnectAttempt::Retry;
+            }
+            () = tokio::time::sleep_until(next_launch.unwrap_or(deadline)), if next_launch.is_some() => {}
+            Some(res) = in_flight.join_next(), if !in_flight.is_empty() => {
+                if let Ok(Some((endpoint, conn, target))) = res {
+                    break ConnectAttempt::Connected { endpoint, conn, target };
+                }
+            }
+        }
+        if let Some(addr) = remaining.next() {
+            in_flight.spawn(connect_single(addr, client_cfg.clone(), Arc::clone(config)));
+            next_launch = (remaining.len() > 0).then(|| tokio::time::Instant::now() + stagger);
+        } else {
+            next_launch = None;
+            if in_flight.is_empty() {
+                break ConnectAttempt::Retry;
+            }
         }
     };
 
-    let conn_res = tokio::select! {
-        _ = shutdown.wait_for(|&stop| stop) => {
-            endpoint.close(CLOSE_CODE_SHUTDOWN, b"shutdown");
-            return ConnectAttempt::Shutdown;
-        }
-        res = tokio::time::timeout(connect_timeout, connecting) => res,
-    };
+    in_flight.abort_all();
+    while in_flight.join_next().await.is_some() {}
+    outcome
+}
 
-    match conn_res {
-        Ok(Ok(conn)) => ConnectAttempt::Connected {
-            endpoint,
-            conn,
-            target,
+async fn connect_single(
+    target: SocketAddr,
+    client_cfg: ClientConfig,
+    config: Arc<Config>,
+) -> Option<(Endpoint, Connection, SocketAddr)> {
+    let bind = SocketAddr::new(
+        if target.is_ipv4() {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
         },
-        Ok(Err(err)) => {
-            tracing::warn!(remote = %target, error = %err, "QUIC handshake failed");
-            endpoint.close(CLOSE_CODE_SHUTDOWN, b"handshake failed");
-            ConnectAttempt::Retry
-        }
-        Err(_) => {
-            tracing::warn!(remote = %target, "QUIC connect timed out");
-            endpoint.close(CLOSE_CODE_SHUTDOWN, b"connect timeout");
-            ConnectAttempt::Retry
-        }
-    }
+        0,
+    );
+    let mut guard = CloseOnDrop(Some(
+        make_quinn_endpoint(
+            bind,
+            None,
+            config.interface.dscp,
+            config.interface.socket_priority,
+        )
+        .inspect_err(|err| tracing::warn!(%target, error = %err, "failed to bind UDP socket"))
+        .ok()?,
+    ));
+    let connecting = guard
+        .0
+        .as_ref()?
+        .connect_with(client_cfg, target, QUIC_SERVER_NAME)
+        .inspect_err(|err| {
+            tracing::warn!(remote = %target, error = %err, "failed to initiate QUIC connect");
+        })
+        .ok()?;
+    let conn = connecting
+        .await
+        .inspect_err(|err| tracing::warn!(remote = %target, error = %err, "QUIC handshake failed"))
+        .ok()?;
+    Some((guard.0.take()?, conn, target))
 }
 
 async fn resolve_endpoint(endpoint: &EndpointAddr) -> Result<Vec<SocketAddr>, std::io::Error> {
@@ -408,4 +471,122 @@ async fn sleep_or_shutdown(duration: Duration, shutdown: &mut watch::Receiver<bo
         () = tokio::time::sleep(duration) => false,
     };
     stopped || *shutdown.borrow()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::UdpSocket;
+
+    use crate::crypto::PrivateKey;
+    use crate::transport::build_server_endpoint_config;
+
+    use super::*;
+
+    #[test]
+    fn interleave_addrs_prefers_v6_and_deduplicates() {
+        let v4_a: SocketAddr = "192.0.2.1:51821".parse().unwrap();
+        let v4_b: SocketAddr = "192.0.2.2:51821".parse().unwrap();
+        let v6_a: SocketAddr = "[2001:db8::1]:51821".parse().unwrap();
+        let v6_b: SocketAddr = "[2001:db8::2]:51821".parse().unwrap();
+
+        assert_eq!(
+            interleave_addrs([v4_a, v6_a, v6_b, v4_a, v4_b, v6_a]),
+            vec![v6_a, v4_a, v6_b, v4_b]
+        );
+        assert_eq!(interleave_addrs([v4_a, v4_b]), vec![v4_a, v4_b]);
+        assert_eq!(interleave_addrs([v6_a]), vec![v6_a]);
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_falls_back_past_blackholed_first_candidate() {
+        let server_sk = PrivateKey::generate().unwrap();
+        let client_sk = PrivateKey::generate().unwrap();
+
+        // Blackhole UDP socket that accepts packets and never responds
+        let blackhole = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let blackhole_addr = blackhole.local_addr().unwrap();
+
+        // Live QUIC server on a second loopback address
+        let server_cfg = Config::parse_str(&format!(
+            r#"
+[interface]
+mode = "server"
+interface = "can0"
+listen_addrs = ["127.0.0.1"]
+listen_port = 0
+private_key = "{}"
+
+[[peer]]
+public_key = "{}"
+"#,
+            server_sk.to_base64().as_str(),
+            client_sk.public_key().to_base64(),
+        ))
+        .unwrap();
+        let srv_ep = make_quinn_endpoint(
+            "127.0.0.1:0".parse().unwrap(),
+            Some(build_server_endpoint_config(&server_cfg).unwrap()),
+            None,
+            None,
+        )
+        .unwrap();
+        let live_addr = srv_ep.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let conn = srv_ep.accept().await.unwrap().await.unwrap();
+            (srv_ep, conn)
+        });
+
+        let client_cfg = Arc::new(
+            Config::parse_str(&format!(
+                r#"
+[interface]
+mode = "client"
+interface = "vcan0"
+private_key = "{}"
+
+[[peer]]
+public_key = "{}"
+endpoint = "{live_addr}"
+"#,
+                client_sk.to_base64().as_str(),
+                server_sk.public_key().to_base64(),
+            ))
+            .unwrap(),
+        );
+        let quic_client_cfg = build_client_endpoint_config(&client_cfg).unwrap();
+        let (_stop_tx, mut stop_rx) = watch::channel(false);
+
+        let started = Instant::now();
+        let attempt = connect_happy_eyeballs(
+            vec![blackhole_addr, live_addr],
+            &quic_client_cfg,
+            &client_cfg,
+            Duration::from_secs(5),
+            Duration::from_millis(100),
+            &mut stop_rx,
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        let ConnectAttempt::Connected {
+            endpoint,
+            conn,
+            target,
+        } = attempt
+        else {
+            panic!("expected Happy Eyeballs to connect to live_addr");
+        };
+        assert_eq!(target, live_addr);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "Happy Eyeballs waited too long ({elapsed:?}) instead of staggering past blackhole"
+        );
+
+        let (srv_ep, srv_conn) = accept_task.await.unwrap();
+        conn.close(CLOSE_CODE_SHUTDOWN, b"done");
+        srv_conn.close(CLOSE_CODE_SHUTDOWN, b"done");
+        endpoint.wait_idle().await;
+        srv_ep.wait_idle().await;
+        drop(blackhole);
+    }
 }

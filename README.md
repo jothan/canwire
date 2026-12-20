@@ -5,7 +5,7 @@ CANwire is a secure Linux SocketCAN network extender over QUIC, designed around 
 ## Features
 
 - **Mutual raw public key auth (RFC 7250):** Ed25519 keys pinned directly in config; unknown peers are rejected during the TLS 1.3 / QUIC handshake (`ALPN: canwire/1`).
-- **Simultaneous IPv4 & IPv6:** Servers bind separate IPv4 and `IPV6_V6ONLY` IPv6 UDP sockets by default; clients resolve `hostname:port`, IPv4, and `[IPv6]:port` endpoints and rotate across addresses on reconnect.
+- **Simultaneous IPv4 & IPv6:** Servers bind separate IPv4 and `IPV6_V6ONLY` IPv6 UDP sockets by default; clients resolve `hostname:port`, IPv4, and `[IPv6]:port` endpoints and connect using Happy Eyeballs (RFC 8305) across IPv6 and IPv4 addresses.
 - **Shared-bus fan-out:** A server bridges its local CAN interface to all connected clients and fans frames out client-to-client without self-echo loops.
 - **Per-rule transport & ordering:** Match 11-bit (`std:`) and 29-bit (`ext:`) CAN IDs by exact value, ID/mask, or wildcard to choose:
   - `reliable` — dedicated prioritized unidirectional QUIC stream per flow (lossless, ordered within flow, no head-of-line blocking across rules).
