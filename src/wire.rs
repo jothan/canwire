@@ -337,8 +337,9 @@ pub fn unpack_datagram_batch(mut buf: &[u8]) -> Result<Vec<WireFrame>, WireError
 /// Returns `true` iff `seq` is strictly newer than `last_seen` (`1 <= (seq - last_seen) mod 2^32 < 2^31`).
 /// Equal values (`diff == 0`) and the half-space boundary (`diff == 2^31`) return `false`.
 #[inline]
+#[must_use]
 pub fn rfc1982_is_newer(seq: u32, last_seen: u32) -> bool {
-    (seq.wrapping_sub(last_seen) as i32) > 0
+    seq.wrapping_sub(last_seen).cast_signed() > 0
 }
 
 /// Outcome of applying RFC 1982 `drop-old` filtering to an incoming frame.
@@ -420,7 +421,7 @@ mod tests {
         assert_eq!(dec1, std_frame);
         let (dec2, rest) = WireFrame::decode_prefix(rest).unwrap();
         assert_eq!(dec2, ext_frame);
-        assert!(rest.is_empty());
+        assert_eq!(rest, []);
     }
 
     #[test]

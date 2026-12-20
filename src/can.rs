@@ -76,10 +76,15 @@ impl RawCanFrame {
                 "CAN ID 0x{can_id:x} out of range for extended={extended}"
             )));
         }
-        if payload.len() > MAX_CLASSIC_DATA_LEN {
+        let Ok(len) = u8::try_from(payload.len()) else {
             return Err(CanError::InvalidFrame(format!(
                 "classic CAN payload length {} exceeds {MAX_CLASSIC_DATA_LEN}",
                 payload.len()
+            )));
+        };
+        if usize::from(len) > MAX_CLASSIC_DATA_LEN {
+            return Err(CanError::InvalidFrame(format!(
+                "classic CAN payload length {len} exceeds {MAX_CLASSIC_DATA_LEN}"
             )));
         }
         let mut data = [0u8; MAX_FD_DATA_LEN];
@@ -92,7 +97,7 @@ impl RawCanFrame {
         Ok(Self {
             can_id,
             flags,
-            len: payload.len() as u8,
+            len,
             data,
         })
     }
@@ -105,9 +110,14 @@ impl RawCanFrame {
                 "CAN ID 0x{can_id:x} out of range for extended={extended}"
             )));
         }
-        if dlc > MAX_CLASSIC_DATA_LEN {
+        let Ok(len) = u8::try_from(dlc) else {
             return Err(CanError::InvalidFrame(format!(
                 "classic CAN RTR DLC {dlc} exceeds {MAX_CLASSIC_DATA_LEN}"
+            )));
+        };
+        if usize::from(len) > MAX_CLASSIC_DATA_LEN {
+            return Err(CanError::InvalidFrame(format!(
+                "classic CAN RTR DLC {len} exceeds {MAX_CLASSIC_DATA_LEN}"
             )));
         }
         let mut flags = FrameFlags::RTR;
@@ -117,7 +127,7 @@ impl RawCanFrame {
         Ok(Self {
             can_id,
             flags,
-            len: dlc as u8,
+            len,
             data: [0u8; MAX_FD_DATA_LEN],
         })
     }
@@ -154,9 +164,15 @@ impl RawCanFrame {
             })?;
             Id::Extended(ext)
         } else {
-            let std_id = StandardId::new(self.can_id as u16).ok_or_else(|| {
-                CanError::InvalidFrame(format!("standard CAN ID 0x{:x} out of range", self.can_id))
-            })?;
+            let std_id = u16::try_from(self.can_id)
+                .ok()
+                .and_then(StandardId::new)
+                .ok_or_else(|| {
+                    CanError::InvalidFrame(format!(
+                        "standard CAN ID 0x{:x} out of range",
+                        self.can_id
+                    ))
+                })?;
             Id::Standard(std_id)
         };
 
@@ -591,26 +607,23 @@ impl CanBus for MemoryCanBus {
             counters.expired_drops.fetch_add(1, Ordering::Relaxed);
             return Ok(SendOutcome::Expired);
         }
-        match deadline {
-            Some(dl) => {
-                let remaining = dl.saturating_duration_since(Instant::now());
-                match tokio::time::timeout(remaining, self.tx.send(*frame)).await {
-                    Ok(Ok(())) => {
-                        counters.tx_frames.fetch_add(1, Ordering::Relaxed);
-                        Ok(SendOutcome::Sent)
-                    }
-                    Ok(Err(_)) => Err(CanError::Closed),
-                    Err(_) => {
-                        counters.expired_drops.fetch_add(1, Ordering::Relaxed);
-                        Ok(SendOutcome::Expired)
-                    }
+        if let Some(dl) = deadline {
+            let remaining = dl.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(remaining, self.tx.send(*frame)).await {
+                Ok(Ok(())) => {
+                    counters.tx_frames.fetch_add(1, Ordering::Relaxed);
+                    Ok(SendOutcome::Sent)
+                }
+                Ok(Err(_)) => Err(CanError::Closed),
+                Err(_) => {
+                    counters.expired_drops.fetch_add(1, Ordering::Relaxed);
+                    Ok(SendOutcome::Expired)
                 }
             }
-            None => {
-                self.tx.send(*frame).await.map_err(|_| CanError::Closed)?;
-                counters.tx_frames.fetch_add(1, Ordering::Relaxed);
-                Ok(SendOutcome::Sent)
-            }
+        } else {
+            self.tx.send(*frame).await.map_err(|_| CanError::Closed)?;
+            counters.tx_frames.fetch_add(1, Ordering::Relaxed);
+            Ok(SendOutcome::Sent)
         }
     }
 }
@@ -635,10 +648,15 @@ mod tests {
         assert!(back.is_extended());
 
         // Extended 29-bit data frame via WireFrame
-        let ext_high = RawCanFrame::new_data(0x1FFCC001, true, &[0, 1, 2, 3, 4, 5, 6, 7]).unwrap();
+        let ext_high = RawCanFrame::new_data(0x1FFC_C001, true, &[0, 1, 2, 3, 4, 5, 6, 7]).unwrap();
         let wire = ext_high.to_wire(7, 42).unwrap();
         let from_wire = RawCanFrame::from_wire(&wire).unwrap();
         assert_eq!(from_wire, ext_high);
+
+        // Mutated out-of-range standard ID must not silently truncate to u16
+        let mut bogus_std = std_frame;
+        bogus_std.can_id = 0x0001_0000;
+        assert!(bogus_std.to_socketcan().is_err());
 
         // Classic RTR frame preserves DLC across SocketCAN and WireFrame
         let rtr = RawCanFrame::new_remote(0x123, false, 6).unwrap();
@@ -669,11 +687,7 @@ mod tests {
 
         let counters = CanTxCounters::default();
         let expired = bus
-            .send_frame(
-                &f1,
-                Some(Instant::now() - Duration::from_millis(1)),
-                &counters,
-            )
+            .send_frame(&f1, Some(Instant::now()), &counters)
             .await
             .unwrap();
         assert_eq!(expired, SendOutcome::Expired);

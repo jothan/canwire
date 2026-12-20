@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Jonathan Bastien-Filiatrault <joe@x2a.org>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -47,14 +48,15 @@ max_ack_delay_ms = 2
     );
 
     for (name, pk) in peers {
-        doc.push_str(&format!(
+        let _ = write!(
+            doc,
             r#"
 [[peer]]
 name = "{name}"
 public_key = "{}"
 "#,
             pk.to_base64(),
-        ));
+        );
     }
 
     doc.push_str(rules_toml);
@@ -196,8 +198,8 @@ priority = 20
     assert!(received.contains(&f_rtr));
 
     // Send unreliable extended telemetry burst from server -> client (zero-delay batched datagram)
-    let telem1 = RawCanFrame::new_data(0x1FFCC001, true, &[10, 11]).unwrap();
-    let telem2 = RawCanFrame::new_data(0x1FFCC002, true, &[12, 13]).unwrap();
+    let telem1 = RawCanFrame::new_data(0x1FFC_C001, true, &[10, 11]).unwrap();
+    let telem2 = RawCanFrame::new_data(0x1FFC_C002, true, &[12, 13]).unwrap();
     server_ep
         .tx_to_bus
         .send(StampedFrame::now(telem1))
@@ -255,8 +257,8 @@ recv_policy = "pass"
         BoundServer::bind(server_cfg, server_bus, Arc::clone(&server_stats)).unwrap();
     let addrs = bound_server.local_addrs();
     assert_eq!(addrs.len(), 2);
-    let v4_addr = addrs.iter().copied().find(|a| a.is_ipv4()).unwrap();
-    let v6_addr = addrs.iter().copied().find(|a| a.is_ipv6()).unwrap();
+    let v4_addr = addrs.iter().copied().find(SocketAddr::is_ipv4).unwrap();
+    let v6_addr = addrs.iter().copied().find(SocketAddr::is_ipv6).unwrap();
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let server_task = tokio::spawn(bound_server.run(shutdown_rx.clone()));
@@ -569,11 +571,13 @@ max_age_ms = 20
     let cli_task = tokio::spawn(cli_runner);
 
     // 1) Local max_age_ms expiry on sender: old frame dropped before sending, fresh frame delivered
-    let stale_frame = RawCanFrame::new_data(0x1FFCC001, true, &[0x01]).unwrap();
-    let fresh_frame = RawCanFrame::new_data(0x1FFCC001, true, &[0x02]).unwrap();
+    let stale_frame = RawCanFrame::new_data(0x1FFC_C001, true, &[0x01]).unwrap();
+    let fresh_frame = RawCanFrame::new_data(0x1FFC_C001, true, &[0x02]).unwrap();
+    let stale_received_at = Instant::now();
+    tokio::time::sleep(Duration::from_millis(30)).await;
     cli_handle.enqueue(StampedFrame {
         frame: stale_frame,
-        received_at: Instant::now() - Duration::from_millis(100),
+        received_at: stale_received_at,
     });
     cli_handle.enqueue(StampedFrame::now(fresh_frame));
 
@@ -586,9 +590,9 @@ max_age_ms = 20
 
     // 2) Receiver RFC 1982 drop-old: send raw datagrams with seq=10, then stale seq=9, then seq=11
     //    on flow_id=99. Only seq=10 and seq=11 should be delivered.
-    let w10 = WireFrame::new(0x1FFCC002, 10, 99, FrameFlags::EFF, &[10]).unwrap();
-    let w9 = WireFrame::new(0x1FFCC002, 9, 99, FrameFlags::EFF, &[9]).unwrap();
-    let w11 = WireFrame::new(0x1FFCC002, 11, 99, FrameFlags::EFF, &[11]).unwrap();
+    let w10 = WireFrame::new(0x1FFC_C002, 10, 99, FrameFlags::EFF, &[10]).unwrap();
+    let w9 = WireFrame::new(0x1FFC_C002, 9, 99, FrameFlags::EFF, &[9]).unwrap();
+    let w11 = WireFrame::new(0x1FFC_C002, 11, 99, FrameFlags::EFF, &[11]).unwrap();
 
     for w in [w10, w9, w11] {
         let dgrams = pack_datagram_batch(&[w], 1200).unwrap();

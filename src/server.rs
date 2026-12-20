@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use quinn::{Endpoint, Incoming};
@@ -146,7 +146,7 @@ impl<B: CanBus> BoundServer<B> {
         let mut fatal_err = None;
         let mut can_rx_finished = false;
         tokio::select! {
-            _ = wait_for_shutdown(&mut shutdown) => {
+            () = wait_for_shutdown(&mut shutdown) => {
                 tracing::info!("server received shutdown signal");
             }
             res = &mut can_rx_handle => {
@@ -171,7 +171,7 @@ impl<B: CanBus> BoundServer<B> {
 
         // Close and drop all active client session handles cleanly
         {
-            let mut guard = sessions.write().unwrap_or_else(|e| e.into_inner());
+            let mut guard = sessions.write().unwrap_or_else(PoisonError::into_inner);
             for (_, peer) in guard.drain() {
                 peer.handle.close(CLOSE_CODE_SHUTDOWN, b"server shutdown");
             }
@@ -223,7 +223,7 @@ impl IncomingFrameSink for ServerPeerSink {
         // Fan out to all other connected clients (never echo back to sender)
         let stamped = StampedFrame::now(item.frame);
         {
-            let guard = self.sessions.read().unwrap_or_else(|e| e.into_inner());
+            let guard = self.sessions.read().unwrap_or_else(PoisonError::into_inner);
             for (&id, peer) in guard.iter() {
                 if id != self.sender_id {
                     peer.handle.enqueue(stamped);
@@ -251,11 +251,12 @@ async fn run_can_rx_loop<B: CanBus>(
     let mut batch = Vec::with_capacity(MAX_CAN_DRAIN_BATCH);
     loop {
         bus.recv_batch(&mut batch, MAX_CAN_DRAIN_BATCH).await?;
-        stats
-            .can_rx_frames
-            .fetch_add(batch.len() as u64, Ordering::Relaxed);
+        stats.can_rx_frames.fetch_add(
+            u64::try_from(batch.len()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
 
-        let guard = sessions.read().unwrap_or_else(|e| e.into_inner());
+        let guard = sessions.read().unwrap_or_else(PoisonError::into_inner);
         if guard.is_empty() {
             continue;
         }
@@ -299,7 +300,7 @@ async fn run_accept_loop(
     loop {
         while client_tasks.try_join_next().is_some() {}
         tokio::select! {
-            _ = wait_for_shutdown(&mut shutdown) => break,
+            () = wait_for_shutdown(&mut shutdown) => break,
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else {
                     break;
@@ -351,10 +352,9 @@ async fn handle_incoming_client(
         }
     };
 
-    let peer_name = peer_names.get(&peer_pk).cloned();
-    let peer_label = peer_name
-        .as_deref()
-        .map(str::to_string)
+    let peer_label = peer_names
+        .get(&peer_pk)
+        .cloned()
         .unwrap_or_else(|| peer_pk.to_base64());
 
     let session_id = next_session_id.fetch_add(1, Ordering::Relaxed);
@@ -369,7 +369,7 @@ async fn handle_incoming_client(
 
     // Register session, replacing any stale connection from the same peer public key
     let superseded = {
-        let mut guard = sessions.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = sessions.write().unwrap_or_else(PoisonError::into_inner);
         let old_ids: Vec<u64> = guard
             .iter()
             .filter_map(|(&id, p)| (p.public_key == peer_pk).then_some(id))
@@ -406,7 +406,7 @@ async fn handle_incoming_client(
 
     let rtt_ms = conn.rtt().as_secs_f64() * 1000.0;
     {
-        let mut guard = sessions.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = sessions.write().unwrap_or_else(PoisonError::into_inner);
         guard.remove(&session_id);
     }
 

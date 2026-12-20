@@ -6,9 +6,11 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
+use backon::{BackoffBuilder as _, ExponentialBuilder};
+use quinn::{ClientConfig, Connection, Endpoint};
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 
@@ -25,9 +27,19 @@ const MAX_CAN_DRAIN_BATCH: usize = 64;
 /// Bounded queue depth for frames heading to the local CAN TX task.
 const CAN_TX_QUEUE_CAP: usize = 512;
 
-/// Reconnect backoff bounds (100 ms → 2 s cap).
+/// Reconnect backoff schedule (100 ms initial, 1 s base cap → `[1 s, 2 s)` with jitter).
 const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
+const MAX_BASE_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(2);
+
+/// Minimum healthy session duration before resetting reconnect backoff.
+const BACKOFF_RESET_AFTER: Duration = Duration::from_secs(2);
+
+const RECONNECT_BACKOFF: ExponentialBuilder = ExponentialBuilder::new()
+    .with_min_delay(INITIAL_BACKOFF)
+    .with_max_delay(MAX_BASE_BACKOFF)
+    .without_max_times()
+    .with_jitter();
 
 /// Maximum time to wait for QUIC endpoint cleanup on disconnect/shutdown.
 const ENDPOINT_IDLE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -132,7 +144,7 @@ pub async fn run_client_with_bus<B: CanBus>(
 
     let connect_timeout =
         Duration::from_millis(config.interface.idle_timeout_ms).max(Duration::from_secs(2));
-    let mut backoff = INITIAL_BACKOFF;
+    let mut backoff = RECONNECT_BACKOFF.build();
     let mut addr_cursor: usize = 0;
     let mut fatal_err = None;
 
@@ -145,107 +157,33 @@ pub async fn run_client_with_bus<B: CanBus>(
             break;
         }
 
-        let candidates = match resolve_endpoint(&endpoint_addr).await {
-            Ok(addrs) if !addrs.is_empty() => addrs,
-            Ok(_) => {
-                tracing::warn!(endpoint = %endpoint_addr, "endpoint resolved to no addresses");
-                if sleep_or_shutdown(backoff, &mut shutdown).await {
+        let (quic_endpoint, conn, target) = match attempt_connect(
+            &endpoint_addr,
+            &mut addr_cursor,
+            &client_cfg,
+            &config,
+            connect_timeout,
+            &mut shutdown,
+        )
+        .await
+        {
+            ConnectAttempt::Connected {
+                endpoint,
+                conn,
+                target,
+            } => (endpoint, conn, target),
+            ConnectAttempt::Retry => {
+                let delay = backoff.next().unwrap_or(MAX_BACKOFF);
+                if sleep_or_shutdown(delay, &mut shutdown).await {
                     break;
                 }
-                backoff = (backoff * 2).min(MAX_BACKOFF);
                 continue;
             }
-            Err(err) => {
-                tracing::warn!(endpoint = %endpoint_addr, error = %err, "failed to resolve endpoint");
-                if sleep_or_shutdown(backoff, &mut shutdown).await {
-                    break;
-                }
-                backoff = (backoff * 2).min(MAX_BACKOFF);
-                continue;
-            }
-        };
-
-        let target = candidates[addr_cursor % candidates.len()];
-        addr_cursor = addr_cursor.wrapping_add(1);
-
-        let local_bind = match target {
-            SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-            SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-        };
-
-        let quic_endpoint = match make_quinn_endpoint(
-            local_bind,
-            None,
-            config.interface.dscp,
-            config.interface.socket_priority,
-        ) {
-            Ok(ep) => ep,
-            Err(err) => {
-                tracing::warn!(%target, error = %err, "failed to bind local UDP socket");
-                if sleep_or_shutdown(backoff, &mut shutdown).await {
-                    break;
-                }
-                backoff = (backoff * 2).min(MAX_BACKOFF);
-                continue;
-            }
-        };
-
-        tracing::info!(
-            endpoint = %endpoint_addr,
-            remote = %target,
-            interface = %config.interface.interface,
-            "connecting to server"
-        );
-
-        let connecting = match quic_endpoint.connect_with(
-            client_cfg.clone(),
-            target,
-            QUIC_SERVER_NAME,
-        ) {
-            Ok(c) => c,
-            Err(err) => {
-                tracing::warn!(remote = %target, error = %err, "failed to initiate QUIC connect");
-                quic_endpoint.close(CLOSE_CODE_SHUTDOWN, b"connect failed");
-                if sleep_or_shutdown(backoff, &mut shutdown).await {
-                    break;
-                }
-                backoff = (backoff * 2).min(MAX_BACKOFF);
-                continue;
-            }
-        };
-
-        let conn_res = tokio::select! {
-            _ = wait_for_shutdown(&mut shutdown) => {
-                quic_endpoint.close(CLOSE_CODE_SHUTDOWN, b"shutdown");
-                break;
-            }
-            res = tokio::time::timeout(connect_timeout, connecting) => res,
-        };
-
-        let conn = match conn_res {
-            Ok(Ok(c)) => c,
-            Ok(Err(err)) => {
-                tracing::warn!(remote = %target, error = %err, "QUIC handshake failed");
-                quic_endpoint.close(CLOSE_CODE_SHUTDOWN, b"handshake failed");
-                if sleep_or_shutdown(backoff, &mut shutdown).await {
-                    break;
-                }
-                backoff = (backoff * 2).min(MAX_BACKOFF);
-                continue;
-            }
-            Err(_) => {
-                tracing::warn!(remote = %target, "QUIC connect timed out");
-                quic_endpoint.close(CLOSE_CODE_SHUTDOWN, b"connect timeout");
-                if sleep_or_shutdown(backoff, &mut shutdown).await {
-                    break;
-                }
-                backoff = (backoff * 2).min(MAX_BACKOFF);
-                continue;
-            }
+            ConnectAttempt::Shutdown => break,
         };
 
         tracing::info!(remote = %target, "connected to server");
-        backoff = INITIAL_BACKOFF;
+        let connected_at = Instant::now();
 
         let (session_stop_tx, session_stop_rx) = watch::channel(*shutdown.borrow());
         let (handle, runner) = create_peer_session(
@@ -257,14 +195,14 @@ pub async fn run_client_with_bus<B: CanBus>(
         );
 
         {
-            let mut guard = active_peer.write().unwrap_or_else(|e| e.into_inner());
+            let mut guard = active_peer.write().unwrap_or_else(PoisonError::into_inner);
             *guard = Some(handle);
         }
 
         tokio::pin!(runner);
         tokio::select! {
-            _ = &mut runner => {}
-            _ = wait_for_shutdown(&mut shutdown) => {
+            () = &mut runner => {}
+            () = wait_for_shutdown(&mut shutdown) => {
                 let _ = session_stop_tx.send(true);
                 runner.await;
             }
@@ -276,7 +214,7 @@ pub async fn run_client_with_bus<B: CanBus>(
         }
 
         {
-            let mut guard = active_peer.write().unwrap_or_else(|e| e.into_inner());
+            let mut guard = active_peer.write().unwrap_or_else(PoisonError::into_inner);
             *guard = None;
         }
 
@@ -288,17 +226,22 @@ pub async fn run_client_with_bus<B: CanBus>(
             break;
         }
 
+        // Only reset backoff after a sustained session so flapping connections still back off
+        if connected_at.elapsed() >= BACKOFF_RESET_AFTER {
+            backoff = RECONNECT_BACKOFF.build();
+        }
+        let delay = backoff.next().unwrap_or(MAX_BACKOFF);
+
         tracing::warn!(
             remote = %target,
             rtt_ms = format_args!("{rtt_ms:.2}"),
-            backoff_ms = backoff.as_millis() as u64,
+            backoff_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
             "disconnected from server; reconnecting"
         );
 
-        if sleep_or_shutdown(backoff, &mut shutdown).await {
+        if sleep_or_shutdown(delay, &mut shutdown).await {
             break;
         }
-        backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 
     can_rx_task.abort();
@@ -310,6 +253,100 @@ pub async fn run_client_with_bus<B: CanBus>(
     match fatal_err {
         Some(err) => Err(err),
         None => Ok(()),
+    }
+}
+
+enum ConnectAttempt {
+    Connected {
+        endpoint: Endpoint,
+        conn: Connection,
+        target: SocketAddr,
+    },
+    Retry,
+    Shutdown,
+}
+
+async fn attempt_connect(
+    endpoint_addr: &EndpointAddr,
+    addr_cursor: &mut usize,
+    client_cfg: &ClientConfig,
+    config: &Config,
+    connect_timeout: Duration,
+    shutdown: &mut watch::Receiver<bool>,
+) -> ConnectAttempt {
+    let candidates = match resolve_endpoint(endpoint_addr).await {
+        Ok(addrs) if !addrs.is_empty() => addrs,
+        Ok(_) => {
+            tracing::warn!(endpoint = %endpoint_addr, "endpoint resolved to no addresses");
+            return ConnectAttempt::Retry;
+        }
+        Err(err) => {
+            tracing::warn!(endpoint = %endpoint_addr, error = %err, "failed to resolve endpoint");
+            return ConnectAttempt::Retry;
+        }
+    };
+
+    let target = candidates[*addr_cursor % candidates.len()];
+    *addr_cursor = addr_cursor.wrapping_add(1);
+
+    let local_bind = match target {
+        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    };
+
+    let endpoint = match make_quinn_endpoint(
+        local_bind,
+        None,
+        config.interface.dscp,
+        config.interface.socket_priority,
+    ) {
+        Ok(ep) => ep,
+        Err(err) => {
+            tracing::warn!(%target, error = %err, "failed to bind local UDP socket");
+            return ConnectAttempt::Retry;
+        }
+    };
+
+    tracing::info!(
+        endpoint = %endpoint_addr,
+        remote = %target,
+        interface = %config.interface.interface,
+        "connecting to server"
+    );
+
+    let connecting = match endpoint.connect_with(client_cfg.clone(), target, QUIC_SERVER_NAME) {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::warn!(remote = %target, error = %err, "failed to initiate QUIC connect");
+            endpoint.close(CLOSE_CODE_SHUTDOWN, b"connect failed");
+            return ConnectAttempt::Retry;
+        }
+    };
+
+    let conn_res = tokio::select! {
+        () = wait_for_shutdown(shutdown) => {
+            endpoint.close(CLOSE_CODE_SHUTDOWN, b"shutdown");
+            return ConnectAttempt::Shutdown;
+        }
+        res = tokio::time::timeout(connect_timeout, connecting) => res,
+    };
+
+    match conn_res {
+        Ok(Ok(conn)) => ConnectAttempt::Connected {
+            endpoint,
+            conn,
+            target,
+        },
+        Ok(Err(err)) => {
+            tracing::warn!(remote = %target, error = %err, "QUIC handshake failed");
+            endpoint.close(CLOSE_CODE_SHUTDOWN, b"handshake failed");
+            ConnectAttempt::Retry
+        }
+        Err(_) => {
+            tracing::warn!(remote = %target, "QUIC connect timed out");
+            endpoint.close(CLOSE_CODE_SHUTDOWN, b"connect timeout");
+            ConnectAttempt::Retry
+        }
     }
 }
 
@@ -338,11 +375,10 @@ async fn run_can_rx_loop<B: CanBus>(
             let _ = bus_err_tx.try_send(err);
             return;
         }
-        stats
-            .can_rx_frames
-            .fetch_add(batch.len() as u64, Ordering::Relaxed);
+        let batch_len = u64::try_from(batch.len()).unwrap_or(u64::MAX);
+        stats.can_rx_frames.fetch_add(batch_len, Ordering::Relaxed);
 
-        let guard = active_peer.read().unwrap_or_else(|e| e.into_inner());
+        let guard = active_peer.read().unwrap_or_else(PoisonError::into_inner);
         if let Some(peer) = guard.as_ref() {
             for &stamped in &batch {
                 peer.enqueue(stamped);
@@ -351,7 +387,7 @@ async fn run_can_rx_loop<B: CanBus>(
             // Drain and discard while offline so stale bursts never accumulate in kernel buffers
             stats
                 .can_rx_offline_drops
-                .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                .fetch_add(batch_len, Ordering::Relaxed);
         }
     }
 }
@@ -387,7 +423,7 @@ async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
 
 async fn sleep_or_shutdown(duration: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
     tokio::select! {
-        _ = wait_for_shutdown(shutdown) => true,
-        _ = tokio::time::sleep(duration) => *shutdown.borrow(),
+        () = wait_for_shutdown(shutdown) => true,
+        () = tokio::time::sleep(duration) => *shutdown.borrow(),
     }
 }

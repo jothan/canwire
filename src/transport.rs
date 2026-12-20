@@ -10,7 +10,7 @@ use std::future::Future;
 use std::io;
 use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
@@ -46,7 +46,7 @@ const RELIABLE_TX_INGRESS_CAP: usize = 256;
 const RELIABLE_FLOW_QUEUE_CAP: usize = 128;
 
 /// Maximum frames coalesced per `write_all` call on a reliable stream (zero delay).
-const RELIABLE_WRITE_COALESCE_MAX: usize = 64;
+const RELIABLE_WRITE_COALESCE_MAX: u64 = 64;
 
 /// QUIC application error codes used when closing connections.
 pub const CLOSE_CODE_SHUTDOWN: VarInt = VarInt::from_u32(0);
@@ -185,7 +185,7 @@ pub fn build_transport_config(
     transport.datagram_receive_buffer_size(Some(DATAGRAM_BUFFER_BYTES));
 
     let max_uni =
-        u32::try_from(iface.max_flows.min(u16::MAX as usize)).unwrap_or(u32::from(u16::MAX));
+        u32::try_from(iface.max_flows.min(usize::from(u16::MAX))).unwrap_or(u32::from(u16::MAX));
     transport.max_concurrent_uni_streams(VarInt::from_u32(max_uni));
     transport.max_concurrent_bidi_streams(VarInt::from_u32(0));
 
@@ -417,7 +417,7 @@ impl UnreliableRing {
 
     /// Push a frame, dropping the oldest entry when full. Returns `true` if an old frame was dropped.
     fn push(&self, item: QueuedUnreliable) -> bool {
-        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         let dropped = if q.len() >= self.cap {
             q.pop_front();
             true
@@ -436,7 +436,7 @@ impl UnreliableRing {
         loop {
             let notified = self.notify.notified();
             {
-                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
                 if !q.is_empty() {
                     out.extend(q.drain(..));
                     return;
@@ -490,20 +490,16 @@ impl PeerHandle {
                     group_key,
                     priority: matched.priority,
                 };
-                match self.reliable_tx.try_send(item) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        self.stats
-                            .quic_tx_reliable_overflows
-                            .fetch_add(1, Ordering::Relaxed);
-                        tracing::warn!(
-                            remote = %self.conn.remote_address(),
-                            "reliable TX queue overflow; closing stalled peer connection"
-                        );
-                        self.conn
-                            .close(CLOSE_CODE_TX_OVERFLOW, b"reliable tx queue overflow");
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {}
+                if let Err(mpsc::error::TrySendError::Full(_)) = self.reliable_tx.try_send(item) {
+                    self.stats
+                        .quic_tx_reliable_overflows
+                        .fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        remote = %self.conn.remote_address(),
+                        "reliable TX queue overflow; closing stalled peer connection"
+                    );
+                    self.conn
+                        .close(CLOSE_CODE_TX_OVERFLOW, b"reliable tx queue overflow");
                 }
             }
         }
@@ -601,7 +597,7 @@ async fn run_peer_connection<S: IncomingFrameSink>(
         reason = &mut closed_fut => {
             tracing::debug!(remote = %conn.remote_address(), %reason, "QUIC connection closed");
         }
-        _ = wait_for_shutdown(&mut shutdown) => {
+        () = wait_for_shutdown(&mut shutdown) => {
             conn.close(CLOSE_CODE_SHUTDOWN, b"shutdown");
         }
     }
@@ -631,9 +627,10 @@ async fn run_unreliable_tx(
     loop {
         ring.drain_into(&mut batch).await;
         let Some(max_dgram) = conn.max_datagram_size() else {
-            stats
-                .quic_tx_datagram_drops
-                .fetch_add(batch.len() as u64, Ordering::Relaxed);
+            stats.quic_tx_datagram_drops.fetch_add(
+                u64::try_from(batch.len()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
             tracing::warn!(
                 remote = %conn.remote_address(),
                 "peer does not advertise QUIC datagram support; dropping unreliable frames"
@@ -653,7 +650,7 @@ async fn run_unreliable_tx(
             }
 
             let alloc = {
-                let mut r = router.lock().unwrap_or_else(|e| e.into_inner());
+                let mut r = router.lock().unwrap_or_else(PoisonError::into_inner);
                 r.allocate(item.rule_index, item.group_key)
             };
             let Some((flow_id, seq)) = alloc else {
@@ -733,7 +730,7 @@ async fn run_reliable_tx(
     while let Some(item) = rx.recv().await {
         while writers.try_join_next().is_some() {}
         let alloc = {
-            let mut r = router.lock().unwrap_or_else(|e| e.into_inner());
+            let mut r = router.lock().unwrap_or_else(PoisonError::into_inner);
             r.allocate(item.rule_index, item.group_key)
         };
         let Some((flow_id, seq)) = alloc else {
@@ -816,7 +813,7 @@ async fn run_reliable_flow_writer(
         first.encode_into(&mut buf);
         let mut count = 1u64;
 
-        while count < RELIABLE_WRITE_COALESCE_MAX as u64 {
+        while count < RELIABLE_WRITE_COALESCE_MAX {
             match rx.try_recv() {
                 Ok(frame) => {
                     frame.encode_into(&mut buf);
@@ -852,9 +849,8 @@ async fn run_datagram_rx<S: IncomingFrameSink>(
     sink: Arc<S>,
 ) {
     loop {
-        let dgram = match conn.read_datagram().await {
-            Ok(d) => d,
-            Err(_) => return,
+        let Ok(dgram) = conn.read_datagram().await else {
+            return;
         };
         stats.quic_rx_datagrams.fetch_add(1, Ordering::Relaxed);
 
@@ -942,13 +938,10 @@ async fn run_stream_reader<S: IncomingFrameSink>(
             Err(_) => return,
         }
 
-        let header = match FrameHeader::read_from_bytes(&hdr_buf) {
-            Ok(h) => h,
-            Err(_) => {
-                stats.quic_rx_malformed.fetch_add(1, Ordering::Relaxed);
-                conn.close(CLOSE_CODE_PROTOCOL_ERROR, b"invalid stream header");
-                return;
-            }
+        let Ok(header) = FrameHeader::read_from_bytes(&hdr_buf) else {
+            stats.quic_rx_malformed.fetch_add(1, Ordering::Relaxed);
+            conn.close(CLOSE_CODE_PROTOCOL_ERROR, b"invalid stream header");
+            return;
         };
 
         let flags = match header.validate() {
@@ -982,19 +975,16 @@ async fn run_stream_reader<S: IncomingFrameSink>(
             }
         }
 
-        let wire = match WireFrame::new(
+        let Ok(wire) = WireFrame::new(
             header.can_id(),
             header.seq(),
             header.flow_id(),
             flags,
             &payload_buf[..payload_len],
-        ) {
-            Ok(w) => w,
-            Err(_) => {
-                stats.quic_rx_malformed.fetch_add(1, Ordering::Relaxed);
-                conn.close(CLOSE_CODE_PROTOCOL_ERROR, b"invalid wire frame");
-                return;
-            }
+        ) else {
+            stats.quic_rx_malformed.fetch_add(1, Ordering::Relaxed);
+            conn.close(CLOSE_CODE_PROTOCOL_ERROR, b"invalid wire frame");
+            return;
         };
 
         let now = Instant::now();
@@ -1020,7 +1010,7 @@ fn apply_recv_policy(
 
     if matched.recv_policy == RecvPolicy::DropOld {
         let decision = {
-            let mut t = tracker.lock().unwrap_or_else(|e| e.into_inner());
+            let mut t = tracker.lock().unwrap_or_else(PoisonError::into_inner);
             t.check_and_update(wire.header.flow_id(), wire.header.seq())
         };
         match decision {
@@ -1038,10 +1028,10 @@ fn apply_recv_policy(
         }
     }
 
-    let deadline = if !reliable {
-        matched.max_age_ms.map(|ms| now + Duration::from_millis(ms))
-    } else {
+    let deadline = if reliable {
         None
+    } else {
+        matched.max_age_ms.map(|ms| now + Duration::from_millis(ms))
     };
 
     Some(IncomingFrame {

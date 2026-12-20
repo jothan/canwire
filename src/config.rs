@@ -742,9 +742,9 @@ mod tests {
         assert!(!std_masked.matches(true, 0x100));
 
         let ext_masked = CanFilter::parse("ext:0x1FFCC000/0x1FFFC000").unwrap();
-        assert!(ext_masked.matches(true, 0x1FFCC000));
-        assert!(ext_masked.matches(true, 0x1FFCFFFF));
-        assert!(!ext_masked.matches(true, 0x1FFC8000));
+        assert!(ext_masked.matches(true, 0x1FFC_C000));
+        assert!(ext_masked.matches(true, 0x1FFC_FFFF));
+        assert!(!ext_masked.matches(true, 0x1FFC_8000));
 
         // Wildcards
         let any = CanFilter::parse("*").unwrap();
@@ -829,7 +829,7 @@ priority = 10
         assert_eq!(r0.send_mode, SendMode::Reliable);
         assert_eq!(r0.priority, 100);
 
-        let r1 = cfg.match_rule(true, 0x1FFCC123);
+        let r1 = cfg.match_rule(true, 0x1FFC_C123);
         assert_eq!(r1.index, Some(1));
         assert_eq!(r1.send_mode, SendMode::Unreliable);
         assert_eq!(r1.recv_policy, RecvPolicy::DropOld);
