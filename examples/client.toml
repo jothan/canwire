@@ -1,17 +1,20 @@
-# CANwire client configuration example (/etc/canwire/vcan0.toml)
+# CANwire client configuration example for Klipper CAN (/etc/canwire/vcan0.toml)
+# Point Klipper's [mcu] canbus_interface at vcan0 (or name the interface can0).
 # Protect private_key with: chmod 600 /etc/canwire/vcan0.toml
 
 [interface]
 mode = "client"
 interface = "vcan0"
 private_key = "<CLIENT_PRIVATE_KEY>"
-# Create and bring up vcan0 automatically (requires CAP_NET_ADMIN).
-# Omit (default: false) to attach unprivileged to a pre-created interface.
-create_interface = true
-tx_queue_len = 128
+# Mark QUIC packets Expedited Forwarding (works unprivileged; helps Wi-Fi WMM).
 dscp = "EF"
 
-# Optional overrides (shown values are the built-in defaults):
+# Attach unprivileged to a pre-created vcan0 by default (e.g. via systemd-networkd).
+# Uncomment both lines below (and grant CAP_NET_ADMIN) to let canwire create vcan0:
+# create_interface = true
+# tx_queue_len = 128
+
+# Optional QUIC tuning (commented values are the built-in defaults):
 # idle_timeout_ms = 5000
 # keep_alive_ms = 1000
 # max_ack_delay_ms = 2
@@ -20,21 +23,17 @@ dscp = "EF"
 # stats_interval_secs = 60
 
 # Single server peer; endpoint accepts IPv4, [IPv6], or hostname (port defaults to 51821).
-# Fallback defaults for frames not matching any [[rule]] can be set here
-# (built-in defaults: send_mode = "reliable", recv_policy = "pass", priority = 0).
 [[peer]]
-name = "can-server"
+name = "can-bridge"
 public_key = "<SERVER_PUBLIC_KEY>"
 endpoint = "192.168.1.50"
-priority = 20
 
 # Rules are evaluated top-to-bottom (first match wins).
+# Standard Klipper & Katapult 11-bit CAN traffic: one high-priority reliable
+# QUIC stream per MCU TX/RX pair (0x108/0x109, 0x10a/0x10b, admin 0x3f0/0x3f1).
 [[rule]]
 match = "std:*"
+send_mode = "reliable"
+recv_policy = "pass"
+group_mask = 0x7fe
 priority = 100
-
-[[rule]]
-match = "ext:0x1FF00000/0x1FFF0000"
-send_mode = "unreliable"
-recv_policy = "drop-old"
-max_age_ms = 20

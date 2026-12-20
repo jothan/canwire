@@ -11,8 +11,9 @@ license = "GPL-3.0-or-later"
 unsafe_code = "forbid"
 
 [profile.release]
-lto = "thin"
+lto = true
 codegen-units = 1
+panic = "abort"
 strip = "symbols"
 
 [dependencies]

@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -40,13 +43,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - arch: linux-amd64
+          - arch: linux-x86_64
             target: x86_64-unknown-linux-musl
             runner: ubuntu-latest
+            rustflags: -C target-feature=+crt-static -C target-cpu=x86-64-v2
             jemalloc_lg_page: ""
-          - arch: linux-arm64
+          - arch: linux-aarch64
             target: aarch64-unknown-linux-musl
             runner: ubuntu-24.04-arm
+            rustflags: -C target-feature=+crt-static
             jemalloc_lg_page: "16"
     runs-on: ${{ matrix.runner }}
     steps:
@@ -63,7 +68,7 @@ jobs:
       - name: Build static auditable canwire binary
         env:
           CC: musl-gcc
-          RUSTFLAGS: -C target-feature=+crt-static
+          RUSTFLAGS: ${{ matrix.rustflags }}
         run: |
           if [ -n "${{ matrix.jemalloc_lg_page }}" ]; then
             export JEMALLOC_SYS_WITH_LG_PAGE="${{ matrix.jemalloc_lg_page }}"
@@ -106,3 +111,45 @@ jobs:
           cache-targets: false
       - uses: taiki-e/install-action@cargo-audit
       - run: cargo audit
+
+  release:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [check, build-musl, deny, audit]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          pkg_version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          tag_version="${GITHUB_REF_NAME#v}"
+          if [ "$tag_version" != "$pkg_version" ]; then
+            echo "error: tag '$GITHUB_REF_NAME' does not match Cargo.toml version '$pkg_version'" >&2
+            exit 1
+          fi
+      - name: Download release binaries
+        uses: actions/download-artifact@v7
+        with:
+          pattern: canwire-linux-*
+          merge-multiple: true
+          path: dist
+      - name: Verify artifacts and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum -c canwire-linux-x86_64.sha256 canwire-linux-aarch64.sha256)
+          extra_flags=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            extra_flags+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" \
+            --verify-tag \
+            --generate-notes \
+            "${extra_flags[@]}" \
+            dist/canwire-linux-x86_64 \
+            dist/canwire-linux-x86_64.sha256 \
+            dist/canwire-linux-aarch64 \
+            dist/canwire-linux-aarch64.sha256 \
+            contrib/canwire@.service

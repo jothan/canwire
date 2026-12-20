@@ -14,15 +14,50 @@ CANwire is a secure Linux SocketCAN network extender over QUIC, designed around 
 
 ## Quick Start
 
-### 1. Build
+### 1. Install
 
-Requires Rust 1.89+ on Linux:
+#### Option A: Prebuilt static binary (no Rust required)
+
+Static Linux binaries (`canwire-linux-x86_64` and `canwire-linux-aarch64`) are published on [GitHub Releases](https://github.com/jothan/canwire/releases) and need no runtime libraries:
 
 ```sh
-cargo build --release
+ARCH=$(uname -m)
+curl -fLO "https://github.com/jothan/canwire/releases/latest/download/canwire-linux-${ARCH}"
+curl -fLO "https://github.com/jothan/canwire/releases/latest/download/canwire-linux-${ARCH}.sha256"
+sha256sum -c "canwire-linux-${ARCH}.sha256"
+sudo install -m 755 "canwire-linux-${ARCH}" /usr/local/bin/canwire
 ```
 
-The binary is placed at `target/release/canwire`.
+#### Option B: Compile from source (Linux)
+
+If you prefer to build from source (requires a C compiler and Rust 1.89+):
+
+1. Install a C toolchain (on Debian, Ubuntu, or Raspberry Pi OS):
+
+```sh
+sudo apt update && sudo apt install -y build-essential curl git
+```
+
+2. Install Rust via [rustup](https://rustup.rs/) (accept the default prompts, then load it into your current shell):
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source "$HOME/.cargo/env"
+```
+
+3. Download, compile, and install `canwire` in one step (note: on slower boards like a Raspberry Pi this takes a few minutes):
+
+```sh
+cargo install --locked --git https://github.com/jothan/canwire
+```
+
+This installs `canwire` to `~/.cargo/bin/canwire`. To make it available system-wide (including for systemd), copy it to `/usr/local/bin`:
+
+```sh
+sudo install -m 755 ~/.cargo/bin/canwire /usr/local/bin/canwire
+```
+
+*(Developers building from a local checkout can run `cargo build --release`, which outputs `target/release/canwire`.)*
 
 ### 2. Initialize Configs & Exchange Peer Blocks
 
@@ -125,16 +160,20 @@ Evaluated top-to-bottom (first match wins). Unmatched frames fall back to the pe
 
 ## Systemd Deployment
 
-A template unit is provided at [contrib/canwire@.service](contrib/canwire@.service):
+A template unit is provided at [contrib/canwire@.service](contrib/canwire@.service). It runs unprivileged by default (`DynamicUser=yes` with zero capabilities) and passes `/etc/canwire/<name>.toml` via systemd `LoadCredential` so the config file can stay `0600` owned by `root`:
 
 ```sh
-sudo install -m 755 target/release/canwire /usr/local/bin/canwire
-sudo install -m 644 contrib/canwire@.service /etc/systemd/system/canwire@.service
+# Ensure the binary is at /usr/local/bin/canwire (see step 1 above).
+# Download the unit file from the release (or use contrib/canwire@.service from a checkout):
+curl -fLO https://github.com/jothan/canwire/releases/latest/download/canwire@.service
+sudo install -m 644 canwire@.service /etc/systemd/system/canwire@.service
 sudo install -d -m 750 /etc/canwire
 # Place your config at /etc/canwire/can0.toml with mode 600, then:
 sudo systemctl daemon-reload
 sudo systemctl enable --now canwire@can0
 ```
+
+If your config uses `create_interface = true`, `tx_queue_len`, or `socket_priority >= 7`, grant `CAP_NET_ADMIN` to that instance via `sudo systemctl edit canwire@<name>` (see the comment in [contrib/canwire@.service](contrib/canwire@.service)).
 
 ## Testing
 

@@ -818,7 +818,18 @@ impl Config {
 }
 
 /// Check config file permissions on Unix, returning a warning if group- or world-accessible.
+///
+/// Systemd `LoadCredential=` mounts credentials mode `0440` with a per-service ACL inside
+/// `$CREDENTIALS_DIRECTORY`, so read-only group bits are accepted under that directory.
 pub fn check_file_permissions(path: &Path) -> Result<Option<String>, ConfigError> {
+    let cred_dir = std::env::var_os("CREDENTIALS_DIRECTORY").map(std::path::PathBuf::from);
+    check_file_permissions_with_cred_dir(path, cred_dir.as_deref())
+}
+
+fn check_file_permissions_with_cred_dir(
+    path: &Path,
+    cred_dir: Option<&Path>,
+) -> Result<Option<String>, ConfigError> {
     use std::os::unix::fs::PermissionsExt as _;
 
     let meta = fs::metadata(path).map_err(|source| ConfigError::Io {
@@ -827,7 +838,17 @@ pub fn check_file_permissions(path: &Path) -> Result<Option<String>, ConfigError
     })?;
 
     let mode = meta.permissions().mode() & 0o777;
-    if (mode & 0o077) != 0 {
+    let in_cred_dir = cred_dir.is_some_and(|dir| {
+        !dir.as_os_str().is_empty()
+            && fs::canonicalize(path)
+                .ok()
+                .zip(fs::canonicalize(dir).ok())
+                .is_some_and(|(canon_path, canon_dir)| {
+                    canon_path.parent() == Some(canon_dir.as_path())
+                })
+    });
+    let disallowed_mask = if in_cred_dir { 0o037 } else { 0o077 };
+    if (mode & disallowed_mask) != 0 {
         return Ok(Some(format!(
             "config file '{}' has permissive mode {:04o}; recommend chmod 600 to protect private_key",
             path.display(),
@@ -1431,11 +1452,52 @@ public_key = "{}"
         fs::write(&path, "").unwrap();
 
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(check_file_permissions(&path).unwrap(), None);
+        assert_eq!(
+            check_file_permissions_with_cred_dir(&path, None).unwrap(),
+            None
+        );
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o440)).unwrap();
+        assert!(
+            check_file_permissions_with_cred_dir(&path, None)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            check_file_permissions_with_cred_dir(&path, path.parent()).unwrap(),
+            None
+        );
+
+        let fake_cred_dir =
+            std::env::temp_dir().join(format!("canwire-cred-dir-test-{}", std::process::id()));
+        fs::create_dir_all(&fake_cred_dir).unwrap();
+        let escaped_path = fake_cred_dir.join("..").join(path.file_name().unwrap());
+        assert!(
+            check_file_permissions_with_cred_dir(&escaped_path, Some(&fake_cred_dir))
+                .unwrap()
+                .is_some()
+        );
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o460)).unwrap();
+        assert!(
+            check_file_permissions_with_cred_dir(&path, path.parent())
+                .unwrap()
+                .is_some()
+        );
 
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(check_file_permissions(&path).unwrap().is_some());
+        assert!(
+            check_file_permissions_with_cred_dir(&path, None)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            check_file_permissions_with_cred_dir(&path, path.parent())
+                .unwrap()
+                .is_some()
+        );
 
+        let _ = fs::remove_dir(&fake_cred_dir);
         let _ = fs::remove_file(&path);
     }
 }

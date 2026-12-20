@@ -8,15 +8,19 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/canwire up /etc/canwire/%i.toml
+DynamicUser=yes
+LoadCredential=config:/etc/canwire/%i.toml
+ExecStart=/usr/local/bin/canwire up ${CREDENTIALS_DIRECTORY}/config
 Restart=on-failure
 RestartSec=2s
 Environment=RUST_LOG=info
 
-# CAP_NET_ADMIN is only needed for create_interface = true, tx_queue_len,
-# or socket_priority >= 7; remove these two lines for fully unprivileged runs.
-AmbientCapabilities=CAP_NET_ADMIN
-CapabilityBoundingSet=CAP_NET_ADMIN
+# Unprivileged by default. If you need create_interface = true, tx_queue_len,
+# or socket_priority >= 7, override via `systemctl edit canwire@<name>`:
+#   [Service]
+#   AmbientCapabilities=CAP_NET_ADMIN
+#   CapabilityBoundingSet=CAP_NET_ADMIN
+CapabilityBoundingSet=
 
 NoNewPrivileges=yes
 PrivateTmp=yes

@@ -1,14 +1,15 @@
-# CANwire server configuration example (/etc/canwire/can0.toml)
+# CANwire server configuration example for Klipper CAN (/etc/canwire/can0.toml)
 # Protect private_key with: chmod 600 /etc/canwire/can0.toml
 
 [interface]
 mode = "server"
 interface = "can0"
 private_key = "<SERVER_PRIVATE_KEY>"
-tx_queue_len = 128
+# Mark QUIC packets Expedited Forwarding (works unprivileged; helps Wi-Fi WMM).
 dscp = "EF"
 
-# Optional overrides (shown values are the built-in defaults):
+# Optional interface / QUIC tuning (commented values are the built-in defaults):
+# tx_queue_len = 128            # Requires CAP_NET_ADMIN; omit if networkd sets qlen
 # listen_addrs = ["0.0.0.0", "::"]
 # listen_port = 51821
 # idle_timeout_ms = 5000
@@ -22,10 +23,10 @@ dscp = "EF"
 # Each peer can override fallback defaults for frames not matching any [[rule]]
 # (built-in defaults: send_mode = "reliable", recv_policy = "pass", priority = 0).
 [[peer]]
-name = "controller"
+name = "klippy-host"
 public_key = "<CONTROLLER_PUBLIC_KEY>"
-priority = 20
 
+# Optional second peer (e.g., dev laptop running candump or Katapult flashtool.py)
 [[peer]]
 name = "monitor"
 public_key = "<MONITOR_PUBLIC_KEY>"
@@ -33,19 +34,14 @@ public_key = "<MONITOR_PUBLIC_KEY>"
 # Rules are evaluated top-to-bottom (first match wins).
 # Rule defaults: send_mode = "reliable", recv_policy = "pass", priority = 0.
 
-# 11-bit standard CAN frames: high-priority reliable stream
+# Standard Klipper & Katapult 11-bit CAN traffic:
+# - Uses high-priority reliable QUIC streams (best latency tail under Wi-Fi loss).
+# - group_mask = 0x7fe masks bit 0 (TX/RX pair) so each MCU (e.g. 0x108/0x109,
+#   0x10a/0x10b) and admin/discovery (0x3f0/0x3f1) gets its own independent
+#   ordered stream with no head-of-line blocking between MCUs.
 [[rule]]
 match = "std:*"
+send_mode = "reliable"
+recv_policy = "pass"
+group_mask = 0x7fe
 priority = 100
-
-# 29-bit extended telemetry range: unreliable datagrams, drop stale frames
-[[rule]]
-match = "ext:0x1FF00000/0x1FFF0000"
-send_mode = "unreliable"
-recv_policy = "drop-old"
-max_age_ms = 20
-
-# 29-bit extended diagnostic logs: isolated reliable stream, lowest priority
-[[rule]]
-match = "ext:0x1FF10000/0x1FFF0000"
-priority = 0
