@@ -157,28 +157,24 @@ impl FrameHeader {
         Ok(flags)
     }
 
+    #[must_use]
     pub fn can_id(&self) -> u32 {
         self.can_id.get()
     }
 
+    #[must_use]
     pub fn seq(&self) -> u32 {
         self.seq.get()
     }
 
+    #[must_use]
     pub fn flow_id(&self) -> u16 {
         self.flow_id.get()
     }
 
-    pub fn flags(&self) -> Result<FrameFlags, WireError> {
-        FrameFlags::from_bits(self.flags).ok_or(WireError::ReservedFlags(self.flags))
-    }
-
+    #[must_use]
     pub fn payload_len(&self) -> usize {
         usize::from(self.len)
-    }
-
-    pub fn is_extended(&self) -> bool {
-        (self.flags & FrameFlags::EFF.bits()) != 0
     }
 }
 
@@ -214,11 +210,13 @@ impl WireFrame {
     }
 
     /// Active payload bytes (`0..=8` for Classic CAN, `0..=64` for CAN FD).
+    #[must_use]
     pub fn payload(&self) -> &[u8] {
         &self.data[..self.header.payload_len()]
     }
 
     /// Total serialized byte length (`HEADER_LEN + payload.len()`).
+    #[must_use]
     pub fn encoded_len(&self) -> usize {
         HEADER_LEN + self.header.payload_len()
     }
@@ -261,6 +259,7 @@ pub struct DatagramBatcher {
 }
 
 impl DatagramBatcher {
+    #[must_use]
     pub fn new(max_datagram_size: usize) -> Self {
         Self {
             max_datagram_size,
@@ -361,6 +360,7 @@ pub struct FlowTracker {
 }
 
 impl FlowTracker {
+    #[must_use]
     pub fn new(max_flows: usize) -> Self {
         Self {
             max_flows,
@@ -390,10 +390,7 @@ impl FlowTracker {
         self.last_seen.clear();
     }
 
-    pub fn len(&self) -> usize {
-        self.last_seen.len()
-    }
-
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.last_seen.is_empty()
     }

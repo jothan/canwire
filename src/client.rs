@@ -18,7 +18,7 @@ use crate::can::{CanBus, CanError, SocketCanBus, prepare_interface};
 use crate::config::{Config, EndpointAddr, Mode};
 use crate::transport::{
     BridgeStats, CLOSE_CODE_SHUTDOWN, IncomingFrame, IncomingFrameSink, PeerHandle, TransportError,
-    build_client_endpoint_config, create_peer_session, make_quinn_endpoint,
+    build_client_endpoint_config, create_peer_session, make_quinn_endpoint, run_can_tx_loop,
 };
 
 /// Maximum CAN frames drained per zero-delay batch from the local CAN socket.
@@ -143,7 +143,7 @@ pub async fn run_client_with_bus<B: CanBus>(
     });
 
     let connect_timeout =
-        Duration::from_millis(config.interface.idle_timeout_ms).max(Duration::from_secs(2));
+        Duration::from_millis(config.interface.idle_timeout_ms.get()).max(Duration::from_secs(2));
     let mut backoff = RECONNECT_BACKOFF.build();
     let mut addr_cursor: usize = 0;
     let mut fatal_err = None;
@@ -201,17 +201,17 @@ pub async fn run_client_with_bus<B: CanBus>(
         }
 
         tokio::pin!(runner);
-        tokio::select! {
-            () = &mut runner => {}
-            () = wait_for_shutdown(&mut shutdown) => {
-                let _ = session_stop_tx.send(true);
-                runner.await;
-            }
+        let need_stop = tokio::select! {
+            () = &mut runner => false,
+            _ = shutdown.wait_for(|&stop| stop) => true,
             Some(err) = bus_err_rx.recv() => {
                 fatal_err = Some(ClientError::Can(err));
-                let _ = session_stop_tx.send(true);
-                runner.await;
+                true
             }
+        };
+        if need_stop {
+            let _ = session_stop_tx.send(true);
+            runner.await;
         }
 
         {
@@ -275,14 +275,23 @@ async fn attempt_connect(
     connect_timeout: Duration,
     shutdown: &mut watch::Receiver<bool>,
 ) -> ConnectAttempt {
-    let candidates = match resolve_endpoint(endpoint_addr).await {
-        Ok(addrs) if !addrs.is_empty() => addrs,
-        Ok(_) => {
+    let resolved = tokio::select! {
+        _ = shutdown.wait_for(|&stop| stop) => return ConnectAttempt::Shutdown,
+        res = tokio::time::timeout(connect_timeout, resolve_endpoint(endpoint_addr)) => res,
+    };
+
+    let candidates = match resolved {
+        Ok(Ok(addrs)) if !addrs.is_empty() => addrs,
+        Ok(Ok(_)) => {
             tracing::warn!(endpoint = %endpoint_addr, "endpoint resolved to no addresses");
             return ConnectAttempt::Retry;
         }
-        Err(err) => {
+        Ok(Err(err)) => {
             tracing::warn!(endpoint = %endpoint_addr, error = %err, "failed to resolve endpoint");
+            return ConnectAttempt::Retry;
+        }
+        Err(_) => {
+            tracing::warn!(endpoint = %endpoint_addr, "endpoint resolution timed out");
             return ConnectAttempt::Retry;
         }
     };
@@ -325,7 +334,7 @@ async fn attempt_connect(
     };
 
     let conn_res = tokio::select! {
-        () = wait_for_shutdown(shutdown) => {
+        _ = shutdown.wait_for(|&stop| stop) => {
             endpoint.close(CLOSE_CODE_SHUTDOWN, b"shutdown");
             return ConnectAttempt::Shutdown;
         }
@@ -393,38 +402,10 @@ async fn run_can_rx_loop<B: CanBus>(
     }
 }
 
-async fn run_can_tx_loop<B: CanBus>(
-    bus: Arc<B>,
-    stats: Arc<BridgeStats>,
-    mut rx: mpsc::Receiver<IncomingFrame>,
-    bus_err_tx: mpsc::Sender<CanError>,
-) {
-    while let Some(item) = rx.recv().await {
-        if let Err(err) = bus
-            .send_frame(&item.frame, item.deadline, &stats.can_tx)
-            .await
-        {
-            tracing::error!(error = %err, "fatal SocketCAN TX error");
-            let _ = bus_err_tx.try_send(err);
-            return;
-        }
-    }
-}
-
-async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
-    if *shutdown.borrow() {
-        return;
-    }
-    while shutdown.changed().await.is_ok() {
-        if *shutdown.borrow() {
-            return;
-        }
-    }
-}
-
 async fn sleep_or_shutdown(duration: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
-    tokio::select! {
-        () = wait_for_shutdown(shutdown) => true,
-        () = tokio::time::sleep(duration) => *shutdown.borrow(),
-    }
+    let stopped = tokio::select! {
+        _ = shutdown.wait_for(|&stop| stop) => true,
+        () = tokio::time::sleep(duration) => false,
+    };
+    stopped || *shutdown.borrow()
 }

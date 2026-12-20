@@ -5,22 +5,27 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use ed25519_dalek::pkcs8::{DecodePublicKey as _, EncodePublicKey as _};
-use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
+use ed25519_dalek::pkcs8::{DecodePublicKey as _, EncodePrivateKey as _, EncodePublicKey as _};
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::client::AlwaysResolvesClientRawPublicKeys;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, ServerName, SubjectPublicKeyInfoDer, UnixTime};
+use rustls::crypto::verify_tls13_signature_with_raw_key;
+use rustls::pki_types::{
+    CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, SubjectPublicKeyInfoDer,
+    UnixTime,
+};
 use rustls::server::AlwaysResolvesServerRawPublicKeys;
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::sign::{CertifiedKey, Signer as RustlsSigner, SigningKey as RustlsSigningKey};
+use rustls::sign::CertifiedKey;
 use rustls::{
     CertificateError, DigitallySignedStruct, DistinguishedName, Error as TlsError, PeerMisbehaved,
-    SignatureAlgorithm, SignatureScheme,
+    SignatureScheme,
 };
 use thiserror::Error;
 use zeroize::{Zeroize as _, Zeroizing};
@@ -74,7 +79,10 @@ impl PrivateKey {
     /// Generate a fresh Ed25519 private key using the OS CSPRNG.
     pub fn generate() -> Result<Self, CryptoError> {
         let mut seed = [0u8; KEY_LEN];
-        getrandom::fill(&mut seed).map_err(|e| CryptoError::Random(e.to_string()))?;
+        crypto_provider()
+            .secure_random
+            .fill(&mut seed)
+            .map_err(|e| CryptoError::Random(format!("{e:?}")))?;
         let inner = SigningKey::from_bytes(&seed);
         seed.zeroize();
         Ok(Self { inner })
@@ -95,6 +103,7 @@ impl PrivateKey {
     }
 
     /// Encode this private key as standard base64 (44 characters).
+    #[must_use]
     pub fn to_base64(&self) -> Zeroizing<String> {
         let mut bytes = self.inner.to_bytes();
         let encoded = Zeroizing::new(BASE64_STANDARD.encode(bytes));
@@ -103,6 +112,7 @@ impl PrivateKey {
     }
 
     /// Derive the corresponding Ed25519 public key.
+    #[must_use]
     pub fn public_key(&self) -> PublicKey {
         PublicKey {
             inner: self.inner.verifying_key(),
@@ -112,11 +122,21 @@ impl PrivateKey {
     /// Build a `rustls` RFC 7250 `CertifiedKey` containing this key's SPKI DER and signer.
     pub fn to_certified_key(&self) -> Result<Arc<CertifiedKey>, CryptoError> {
         let spki = self.public_key().to_spki_der()?;
-        let signer = Arc::new(DalekSigningKey {
-            signing_key: self.inner.clone(),
-            spki_der: spki.as_ref().to_vec(),
-        });
+        let pkcs8 = self
+            .inner
+            .to_pkcs8_der()
+            .map_err(|e| CryptoError::Spki(e.to_string()))?;
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8.as_bytes().to_vec()));
+        let signer = crypto_provider().key_provider.load_private_key(key_der)?;
         Ok(Arc::new(CertifiedKey::new(vec![spki], signer)))
+    }
+}
+
+impl FromStr for PrivateKey {
+    type Err = CryptoError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_base64(s)
     }
 }
 
@@ -138,6 +158,14 @@ impl fmt::Display for PublicKey {
     }
 }
 
+impl FromStr for PublicKey {
+    type Err = CryptoError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_base64(s)
+    }
+}
+
 impl PublicKey {
     /// Parse a 44-character standard base64 Ed25519 public key.
     pub fn from_base64(input: &str) -> Result<Self, CryptoError> {
@@ -153,13 +181,9 @@ impl PublicKey {
     }
 
     /// Encode this public key as standard base64 (44 characters).
+    #[must_use]
     pub fn to_base64(&self) -> String {
         BASE64_STANDARD.encode(self.inner.to_bytes())
-    }
-
-    /// Raw 32-byte compressed Ed25519 public key representation.
-    pub fn as_bytes(&self) -> &[u8; KEY_LEN] {
-        self.inner.as_bytes()
     }
 
     /// Encode as an ASN.1 `SubjectPublicKeyInfo` DER blob for RFC 7250 TLS exchange.
@@ -177,63 +201,6 @@ impl PublicKey {
             VerifyingKey::from_public_key_der(der).map_err(|e| CryptoError::Spki(e.to_string()))?;
         Ok(Self { inner })
     }
-
-    /// Strictly verify an Ed25519 signature over `message`.
-    fn verify_strict(&self, message: &[u8], signature: &[u8]) -> Result<(), TlsError> {
-        let sig = Signature::from_slice(signature)
-            .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadSignature))?;
-        self.inner
-            .verify_strict(message, &sig)
-            .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadSignature))
-    }
-}
-
-/// Thin `rustls::sign::SigningKey` adapter backed by `ed25519-dalek`.
-struct DalekSigningKey {
-    signing_key: SigningKey,
-    spki_der: Vec<u8>,
-}
-
-impl fmt::Debug for DalekSigningKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("DalekSigningKey(ED25519)")
-    }
-}
-
-impl RustlsSigningKey for DalekSigningKey {
-    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn RustlsSigner>> {
-        if offered.contains(&SignatureScheme::ED25519) {
-            Some(Box::new(DalekSigner(self.signing_key.clone())))
-        } else {
-            None
-        }
-    }
-
-    fn public_key(&self) -> Option<SubjectPublicKeyInfoDer<'_>> {
-        Some(SubjectPublicKeyInfoDer::from(self.spki_der.as_slice()))
-    }
-
-    fn algorithm(&self) -> SignatureAlgorithm {
-        SignatureAlgorithm::ED25519
-    }
-}
-
-struct DalekSigner(SigningKey);
-
-impl fmt::Debug for DalekSigner {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("DalekSigner(ED25519)")
-    }
-}
-
-impl RustlsSigner for DalekSigner {
-    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, TlsError> {
-        Ok(self.0.sign(message).to_bytes().to_vec())
-    }
-
-    fn scheme(&self) -> SignatureScheme {
-        SignatureScheme::ED25519
-    }
 }
 
 fn verify_ed25519_tls13(
@@ -244,10 +211,13 @@ fn verify_ed25519_tls13(
     if dss.scheme != SignatureScheme::ED25519 {
         return Err(PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme.into());
     }
-    let key = PublicKey::from_spki_der(cert.as_ref())
-        .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
-    key.verify_strict(message, dss.signature())?;
-    Ok(HandshakeSignatureValid::assertion())
+    let spki = SubjectPublicKeyInfoDer::from(cert.as_ref());
+    verify_tls13_signature_with_raw_key(
+        message,
+        &spki,
+        dss,
+        &crypto_provider().signature_verification_algorithms,
+    )
 }
 
 /// Client-side RFC 7250 verifier pinning a single expected server Ed25519 public key.

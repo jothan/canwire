@@ -21,7 +21,7 @@ use crate::crypto::{PublicKey, peer_public_key};
 use crate::transport::{
     BridgeStats, CLOSE_CODE_SHUTDOWN, CLOSE_CODE_SUPERSEDED, IncomingFrame, IncomingFrameSink,
     PeerHandle, TransportError, build_server_endpoint_config, create_peer_session,
-    make_quinn_endpoint,
+    make_quinn_endpoint, run_can_tx_loop,
 };
 
 /// Maximum CAN frames drained per zero-delay batch from the local CAN socket.
@@ -92,6 +92,7 @@ impl<B: CanBus> BoundServer<B> {
     }
 
     /// Return the actual bound socket addresses (useful when binding port `0` in tests).
+    #[must_use]
     pub fn local_addrs(&self) -> Vec<SocketAddr> {
         self.endpoints
             .iter()
@@ -104,6 +105,7 @@ impl<B: CanBus> BoundServer<B> {
         let sessions: SessionTable = Arc::new(RwLock::new(HashMap::new()));
         let next_session_id = Arc::new(AtomicU64::new(1));
         let (can_tx_sender, can_tx_receiver) = mpsc::channel::<IncomingFrame>(CAN_TX_QUEUE_CAP);
+        let (bus_err_tx, mut bus_err_rx) = mpsc::channel::<CanError>(1);
 
         let mut tasks = JoinSet::new();
 
@@ -112,6 +114,7 @@ impl<B: CanBus> BoundServer<B> {
             Arc::clone(&self.bus),
             Arc::clone(&self.stats),
             can_tx_receiver,
+            bus_err_tx,
         ));
 
         // Local CAN RX reader & fan-out task
@@ -137,8 +140,12 @@ impl<B: CanBus> BoundServer<B> {
         let mut fatal_err = None;
         let mut can_rx_finished = false;
         tokio::select! {
-            () = wait_for_shutdown(&mut shutdown) => {
+            _ = shutdown.wait_for(|&stop| stop) => {
                 tracing::info!("server received shutdown signal");
+            }
+            Some(err) = bus_err_rx.recv() => {
+                tracing::error!(error = %err, "CAN TX loop terminated");
+                fatal_err = Some(ServerError::Can(err));
             }
             res = &mut can_rx_handle => {
                 can_rx_finished = true;
@@ -259,22 +266,6 @@ async fn run_can_rx_loop<B: CanBus>(
     }
 }
 
-async fn run_can_tx_loop<B: CanBus>(
-    bus: Arc<B>,
-    stats: Arc<BridgeStats>,
-    mut rx: mpsc::Receiver<IncomingFrame>,
-) {
-    while let Some(item) = rx.recv().await {
-        if let Err(err) = bus
-            .send_frame(&item.frame, item.deadline, &stats.can_tx)
-            .await
-        {
-            tracing::error!(error = %err, "fatal SocketCAN TX error");
-            return;
-        }
-    }
-}
-
 async fn run_accept_loop(
     endpoint: Endpoint,
     config: Arc<Config>,
@@ -288,23 +279,22 @@ async fn run_accept_loop(
 
     loop {
         while client_tasks.try_join_next().is_some() {}
-        tokio::select! {
-            () = wait_for_shutdown(&mut shutdown) => break,
-            incoming = endpoint.accept() => {
-                let Some(incoming) = incoming else {
-                    break;
-                };
-                client_tasks.spawn(handle_incoming_client(
-                    incoming,
-                    Arc::clone(&config),
-                    Arc::clone(&stats),
-                    Arc::clone(&sessions),
-                    Arc::clone(&next_session_id),
-                    can_tx.clone(),
-                    shutdown.clone(),
-                ));
-            }
-        }
+        let incoming = tokio::select! {
+            _ = shutdown.wait_for(|&stop| stop) => break,
+            incoming = endpoint.accept() => incoming,
+        };
+        let Some(incoming) = incoming else {
+            break;
+        };
+        client_tasks.spawn(handle_incoming_client(
+            incoming,
+            Arc::clone(&config),
+            Arc::clone(&stats),
+            Arc::clone(&sessions),
+            Arc::clone(&next_session_id),
+            can_tx.clone(),
+            shutdown.clone(),
+        ));
     }
 
     client_tasks.abort_all();
@@ -407,15 +397,4 @@ async fn handle_incoming_client(
         rtt_ms = format_args!("{rtt_ms:.2}"),
         "client disconnected"
     );
-}
-
-async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
-    if *shutdown.borrow() {
-        return;
-    }
-    while shutdown.changed().await.is_ok() {
-        if *shutdown.borrow() {
-            return;
-        }
-    }
 }

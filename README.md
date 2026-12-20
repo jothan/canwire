@@ -92,7 +92,7 @@ kill -USR1 "$(pidof canwire)"
 | `congestion_control` | `"bbr"` \| `"new-reno"` \| `"cubic"` | `"bbr"` | QUIC congestion controller (`"newreno"` alias accepted). |
 | `dscp` | string or `0..=63` | *unset* | DiffServ code point (e.g. `"EF"`, `"CS4"`, `46`) applied via `IP_TOS`/`IPV6_TCLASS`. |
 | `socket_priority` | integer | *unset* | Best-effort `SO_PRIORITY` (values `>= 7` require `CAP_NET_ADMIN`). |
-| `max_flows` | integer (`> 0`) | `4096` | Per-connection cap on tracked flows and concurrent unidirectional streams. |
+| `max_flows` | integer (`1..=65535`) | `4096` | Per-connection cap on tracked flows and concurrent unidirectional streams. |
 | `stats_interval_secs` | integer (`> 0`) | *unset* | Optional periodic stats log interval in seconds. |
 
 ### `[[peer]]`

@@ -7,12 +7,14 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 use std::fs::OpenOptions;
 use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use tracing_subscriber::EnvFilter;
@@ -22,7 +24,7 @@ use canwire::client::run_client;
 use canwire::config::{Config, Mode, check_file_permissions};
 use canwire::crypto::PrivateKey;
 use canwire::server::run_server;
-use canwire::transport::BridgeStats;
+use canwire::transport::{BridgeStats, build_client_endpoint_config, build_server_endpoint_config};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -35,27 +37,12 @@ struct Cli {
     command: Command,
 }
 
-#[derive(Copy, Clone, Debug, ValueEnum)]
-enum CliMode {
-    Server,
-    Client,
-}
-
-impl From<CliMode> for Mode {
-    fn from(mode: CliMode) -> Self {
-        match mode {
-            CliMode::Server => Self::Server,
-            CliMode::Client => Self::Client,
-        }
-    }
-}
-
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Generate a starter server or client config with a fresh Ed25519 private key.
     Init {
         /// Instance role (`server` or `client`).
-        mode: CliMode,
+        mode: Mode,
         /// CAN interface name (defaults to `can0` for server, `vcan0` for client).
         interface: Option<String>,
         /// Write the config to a new file with mode 0600 instead of stdout.
@@ -108,8 +95,8 @@ fn run(cli: Cli) -> Result<(), String> {
             output,
         } => {
             let key = PrivateKey::generate().map_err(|e| e.to_string())?;
-            let toml = Config::init_toml(mode.into(), interface.as_deref(), &key)
-                .map_err(|e| e.to_string())?;
+            let toml =
+                Config::init_toml(mode, interface.as_deref(), &key).map_err(|e| e.to_string())?;
             if let Some(path) = output {
                 write_secret_file(&path, toml.as_bytes())?;
                 eprintln!(
@@ -149,6 +136,14 @@ fn run(cli: Cli) -> Result<(), String> {
                 eprintln!("warning: {warning}");
             }
             let cfg = Config::from_file(&config).map_err(|e| e.to_string())?;
+            match cfg.interface.mode {
+                Mode::Server => {
+                    build_server_endpoint_config(&cfg).map_err(|e| e.to_string())?;
+                }
+                Mode::Client => {
+                    build_client_endpoint_config(&cfg).map_err(|e| e.to_string())?;
+                }
+            }
             println!(
                 "ok: mode={} interface={} pubkey={} peers={} rules={}",
                 cfg.interface.mode,
@@ -174,14 +169,10 @@ fn run(cli: Cli) -> Result<(), String> {
 }
 
 fn write_secret_file(path: &Path, content: &[u8]) -> Result<(), String> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    let mut file = opts
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
         .open(path)
         .map_err(|e| format!("failed to create '{}': {e}", path.display()))?;
     file.write_all(content)
@@ -191,7 +182,10 @@ fn write_secret_file(path: &Path, content: &[u8]) -> Result<(), String> {
 async fn run_bridge(cfg: Config) -> Result<(), String> {
     let stats = Arc::new(BridgeStats::default());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let stats_interval = cfg.interface.stats_interval_secs.map(Duration::from_secs);
+    let stats_interval = cfg
+        .interface
+        .stats_interval_secs
+        .map(|s| Duration::from_secs(s.get()));
 
     let signal_stats = Arc::clone(&stats);
     let signal_task = tokio::spawn(async move {
@@ -212,14 +206,11 @@ async fn run_bridge(cfg: Config) -> Result<(), String> {
     result
 }
 
-#[cfg(unix)]
 async fn handle_signals(
     shutdown_tx: watch::Sender<bool>,
     stats: Arc<BridgeStats>,
     stats_interval: Option<Duration>,
 ) {
-    use tokio::signal::unix::{SignalKind, signal};
-
     let mut sigterm = match signal(SignalKind::terminate()) {
         Ok(s) => Some(s),
         Err(err) => {
@@ -283,33 +274,27 @@ async fn handle_signals(
     }
 }
 
-#[cfg(not(unix))]
-async fn handle_signals(
-    shutdown_tx: watch::Sender<bool>,
-    stats: Arc<BridgeStats>,
-    stats_interval: Option<Duration>,
-) {
-    let mut ticker = stats_interval.map(|period| {
-        let mut iv = interval_at(Instant::now() + period, period);
-        iv.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        iv
-    });
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
 
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                let _ = shutdown_tx.send(true);
-                return;
-            }
-            _ = async {
-                if let Some(ref mut iv) = ticker {
-                    iv.tick().await
-                } else {
-                    std::future::pending::<Instant>().await
-                }
-            } => {
-                tracing::info!(stats = %stats.snapshot(), "bridge stats");
-            }
-        }
+    use super::*;
+
+    #[test]
+    fn write_secret_file_creates_mode_0600_and_refuses_overwrite() {
+        let path = std::env::temp_dir().join(format!(
+            "canwire-secret-file-test-{}.toml",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+
+        write_secret_file(&path, b"secret-content").unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(fs::read(&path).unwrap(), b"secret-content");
+
+        assert!(write_secret_file(&path, b"overwrite").is_err());
+        let _ = fs::remove_file(&path);
     }
 }

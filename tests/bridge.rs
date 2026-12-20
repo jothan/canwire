@@ -7,22 +7,124 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use tokio::sync::{mpsc, watch};
+use socketcan::{CanFrame, EmbeddedFrame as _, ExtendedId, Id, StandardId};
+use tokio::sync::{Mutex, mpsc, watch};
 
 use canwire::can::{
-    MemoryCanBus, MemoryCanEndpoint, RawCanFrame, SocketCanBus, StampedFrame, prepare_interface,
+    CanBus, CanError, CanTxCounters, SendOutcome, SocketCanBus, StampedFrame, prepare_interface,
 };
 use canwire::client::{run_client, run_client_with_bus};
 use canwire::config::Config;
 use canwire::crypto::{PrivateKey, PublicKey};
-use canwire::server::BoundServer;
+use canwire::server::{BoundServer, ServerError};
 use canwire::transport::{
-    BridgeStats, IncomingFrame, IncomingFrameSink, build_client_endpoint_config,
-    build_server_endpoint_config, create_peer_session, make_quinn_endpoint,
+    BridgeStats, CLOSE_CODE_PROTOCOL_ERROR, CLOSE_CODE_SUPERSEDED, CLOSE_CODE_TX_OVERFLOW,
+    IncomingFrame, IncomingFrameSink, build_client_endpoint_config, build_server_endpoint_config,
+    create_peer_session, make_quinn_endpoint,
 };
 use canwire::wire::{FrameFlags, WireFrame, pack_datagram_batch};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+struct MemoryCanBus {
+    rx: Arc<Mutex<mpsc::Receiver<StampedFrame>>>,
+    tx: mpsc::Sender<CanFrame>,
+}
+
+struct MemoryCanEndpoint {
+    tx_to_bus: mpsc::Sender<StampedFrame>,
+    rx_from_bus: mpsc::Receiver<CanFrame>,
+}
+
+impl MemoryCanBus {
+    fn pair(capacity: usize) -> (Self, MemoryCanEndpoint) {
+        let (tx_to_bus, rx) = mpsc::channel(capacity);
+        let (tx, rx_from_bus) = mpsc::channel(capacity);
+        (
+            Self {
+                rx: Arc::new(Mutex::new(rx)),
+                tx,
+            },
+            MemoryCanEndpoint {
+                tx_to_bus,
+                rx_from_bus,
+            },
+        )
+    }
+}
+
+impl CanBus for MemoryCanBus {
+    async fn recv_batch(
+        &self,
+        out: &mut Vec<StampedFrame>,
+        max_batch: usize,
+    ) -> Result<(), CanError> {
+        out.clear();
+        let cap = max_batch.max(1);
+        let mut rx = self.rx.lock().await;
+        let first = rx.recv().await.ok_or(CanError::Closed)?;
+        out.push(first);
+        while out.len() < cap {
+            match rx.try_recv() {
+                Ok(frame) => out.push(frame),
+                Err(_) => break,
+            }
+        }
+        Ok(())
+    }
+
+    async fn send_frame(
+        &self,
+        frame: &CanFrame,
+        deadline: Option<Instant>,
+        counters: &CanTxCounters,
+    ) -> Result<SendOutcome, CanError> {
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            counters.expired_drops.fetch_add(1, Ordering::Relaxed);
+            return Ok(SendOutcome::Expired);
+        }
+        if let Some(dl) = deadline {
+            let remaining = dl.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(remaining, self.tx.send(*frame)).await {
+                Ok(Ok(())) => {
+                    counters.tx_frames.fetch_add(1, Ordering::Relaxed);
+                    Ok(SendOutcome::Sent)
+                }
+                Ok(Err(_)) => Err(CanError::Closed),
+                Err(_) => {
+                    counters.expired_drops.fetch_add(1, Ordering::Relaxed);
+                    Ok(SendOutcome::Expired)
+                }
+            }
+        } else {
+            self.tx.send(*frame).await.map_err(|_| CanError::Closed)?;
+            counters.tx_frames.fetch_add(1, Ordering::Relaxed);
+            Ok(SendOutcome::Sent)
+        }
+    }
+}
+
+fn make_id(can_id: u32, extended: bool) -> Id {
+    if extended {
+        Id::Extended(ExtendedId::new(can_id).expect("valid extended CAN ID"))
+    } else {
+        Id::Standard(
+            StandardId::new(u16::try_from(can_id).expect("std ID fits u16"))
+                .expect("valid standard CAN ID"),
+        )
+    }
+}
+
+fn data_frame(can_id: u32, extended: bool, payload: &[u8]) -> CanFrame {
+    CanFrame::new(make_id(can_id, extended), payload).expect("valid data CAN frame")
+}
+
+fn remote_frame(can_id: u32, extended: bool, dlc: usize) -> CanFrame {
+    CanFrame::new_remote(make_id(can_id, extended), dlc).expect("valid remote CAN frame")
+}
 
 fn make_server_config(
     server_sk: &PrivateKey,
@@ -94,11 +196,34 @@ endpoint = "{}"
     Config::parse_str(&doc).expect("valid client config")
 }
 
-async fn recv_frame(ep: &mut MemoryCanEndpoint) -> RawCanFrame {
+async fn recv_frame(ep: &mut MemoryCanEndpoint) -> CanFrame {
     tokio::time::timeout(TEST_TIMEOUT, ep.rx_from_bus.recv())
         .await
         .expect("timed out waiting for bridged CAN frame")
         .expect("CAN endpoint channel closed")
+}
+
+#[tokio::test]
+async fn memory_can_bus_drains_batch_and_enforces_deadline() {
+    let (bus, ep) = MemoryCanBus::pair(4);
+    let f1 = data_frame(0x100, false, &[1]);
+    let f2 = data_frame(0x101, false, &[2]);
+    ep.tx_to_bus.send(StampedFrame::now(f1)).await.unwrap();
+    ep.tx_to_bus.send(StampedFrame::now(f2)).await.unwrap();
+
+    let mut batch = Vec::new();
+    bus.recv_batch(&mut batch, 8).await.unwrap();
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0].frame, f1);
+    assert_eq!(batch[1].frame, f2);
+
+    let counters = CanTxCounters::default();
+    let expired = bus
+        .send_frame(&f1, Some(Instant::now()), &counters)
+        .await
+        .unwrap();
+    assert_eq!(expired, SendOutcome::Expired);
+    assert_eq!(counters.expired_drops.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]
@@ -154,7 +279,7 @@ priority = 20
     ));
 
     // Wait for initial handshake by sending a probe frame from client -> server
-    let probe = RawCanFrame::new_data(0x100, false, &[0xAA, 0xBB]).unwrap();
+    let probe = data_frame(0x100, false, &[0xAA, 0xBB]);
     let deadline = Instant::now() + TEST_TIMEOUT;
     loop {
         client_ep
@@ -175,10 +300,10 @@ priority = 20
     }
 
     // Send ordered reliable 11-bit frames, low extended ID (0x100), and RTR from client -> server
-    let f_std1 = RawCanFrame::new_data(0x3F0, false, &[1, 2, 3, 4]).unwrap();
-    let f_std2 = RawCanFrame::new_data(0x3F1, false, &[5, 6, 7, 8]).unwrap();
-    let f_ext_low = RawCanFrame::new_data(0x100, true, &[0xDE, 0xAD]).unwrap();
-    let f_rtr = RawCanFrame::new_remote(0x200, false, 5).unwrap();
+    let f_std1 = data_frame(0x3F0, false, &[1, 2, 3, 4]);
+    let f_std2 = data_frame(0x3F1, false, &[5, 6, 7, 8]);
+    let f_ext_low = data_frame(0x100, true, &[0xDE, 0xAD]);
+    let f_rtr = remote_frame(0x200, false, 5);
 
     for f in [f_std1, f_std2, f_ext_low, f_rtr] {
         client_ep
@@ -200,8 +325,8 @@ priority = 20
     assert!(received.contains(&f_rtr));
 
     // Send unreliable extended telemetry burst from server -> client (zero-delay batched datagram)
-    let telem1 = RawCanFrame::new_data(0x1FFC_C001, true, &[10, 11]).unwrap();
-    let telem2 = RawCanFrame::new_data(0x1FFC_C002, true, &[12, 13]).unwrap();
+    let telem1 = data_frame(0x1FFC_C001, true, &[10, 11]);
+    let telem2 = data_frame(0x1FFC_C002, true, &[12, 13]);
     server_ep
         .tx_to_bus
         .send(StampedFrame::now(telem1))
@@ -282,8 +407,8 @@ recv_policy = "pass"
     ));
 
     // Wait until both clients are connected by probing each one
-    let probe_a = RawCanFrame::new_data(0x101, false, &[1]).unwrap();
-    let probe_b = RawCanFrame::new_data(0x102, false, &[2]).unwrap();
+    let probe_a = data_frame(0x101, false, &[1]);
+    let probe_b = data_frame(0x102, false, &[2]);
     let deadline = Instant::now() + TEST_TIMEOUT;
     let mut saw_a = false;
     let mut saw_b = false;
@@ -318,7 +443,7 @@ recv_policy = "pass"
     while server_ep.rx_from_bus.try_recv().is_ok() {}
 
     // 1) Frame from Server CAN bus -> reaches BOTH Client A (IPv4) and Client B (IPv6)
-    let from_bus = RawCanFrame::new_data(0x300, false, &[0x11, 0x22]).unwrap();
+    let from_bus = data_frame(0x300, false, &[0x11, 0x22]);
     server_ep
         .tx_to_bus
         .send(StampedFrame::now(from_bus))
@@ -328,7 +453,7 @@ recv_policy = "pass"
     assert_eq!(recv_frame(&mut ep_b).await, from_bus);
 
     // 2) Frame from Client A -> reaches Server CAN bus AND Client B, NOT echoed back to Client A
-    let from_a = RawCanFrame::new_data(0x400, false, &[0x33, 0x44]).unwrap();
+    let from_a = data_frame(0x400, false, &[0x33, 0x44]);
     ep_a.tx_to_bus
         .send(StampedFrame::now(from_a))
         .await
@@ -343,7 +468,7 @@ recv_policy = "pass"
     );
 
     // 3) Frame from Client B (IPv6) -> reaches Server CAN bus AND Client A (IPv4), NOT Client B
-    let from_b = RawCanFrame::new_data(0x500, true, &[0x55, 0x66]).unwrap();
+    let from_b = data_frame(0x500, true, &[0x55, 0x66]);
     ep_b.tx_to_bus
         .send(StampedFrame::now(from_b))
         .await
@@ -411,7 +536,7 @@ recv_policy = "pass"
     ));
 
     // Exchange frames on connection #1 (advancing unreliable seq > 0)
-    let first_ext = RawCanFrame::new_data(0x1000, true, &[1]).unwrap();
+    let first_ext = data_frame(0x1000, true, &[1]);
     let deadline = Instant::now() + TEST_TIMEOUT;
     loop {
         cli_ep
@@ -434,7 +559,7 @@ recv_policy = "pass"
     tokio::time::sleep(Duration::from_millis(120)).await;
 
     // Inject a frame while offline — client must drain and discard it rather than bursting later
-    let offline_frame = RawCanFrame::new_data(0x777, false, &[0xFF]).unwrap();
+    let offline_frame = data_frame(0x777, false, &[0xFF]);
     cli_ep
         .tx_to_bus
         .send(StampedFrame::now(offline_frame))
@@ -464,7 +589,7 @@ recv_policy = "pass"
     let srv2_task = tokio::spawn(bound2.run(srv2_stop_rx));
 
     // Send a new unreliable frame; seq resets to 0 on the new connection and must be accepted!
-    let after_reconnect = RawCanFrame::new_data(0x1000, true, &[2]).unwrap();
+    let after_reconnect = data_frame(0x1000, true, &[2]);
     let deadline = Instant::now() + TEST_TIMEOUT;
     loop {
         cli_ep
@@ -575,8 +700,8 @@ max_age_ms = 20
     let cli_task = tokio::spawn(cli_runner);
 
     // 1) Local max_age_ms expiry on sender: old frame dropped before sending, fresh frame delivered
-    let stale_frame = RawCanFrame::new_data(0x1FFC_C001, true, &[0x01]).unwrap();
-    let fresh_frame = RawCanFrame::new_data(0x1FFC_C001, true, &[0x02]).unwrap();
+    let stale_frame = data_frame(0x1FFC_C001, true, &[0x01]);
+    let fresh_frame = data_frame(0x1FFC_C001, true, &[0x02]);
     let stale_received_at = Instant::now();
     tokio::time::sleep(Duration::from_millis(30)).await;
     cli_handle.enqueue(StampedFrame {
@@ -611,8 +736,8 @@ max_age_ms = 20
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(r1.frame.payload(), &[10]);
-    assert_eq!(r2.frame.payload(), &[11]);
+    assert_eq!(r1.frame.data(), &[10]);
+    assert_eq!(r2.frame.data(), &[11]);
     assert_eq!(srv_stats.quic_rx_stale_drops.load(Ordering::Relaxed), 1);
 
     stop_tx.send(true).unwrap();
@@ -680,7 +805,7 @@ recv_policy = "drop-old"
     ));
 
     // Wait until both clients receive a broadcast frame from the server bus
-    let frame = RawCanFrame::new_data(0x123, false, &[0x42]).unwrap();
+    let frame = data_frame(0x123, false, &[0x42]);
     let deadline = Instant::now() + TEST_TIMEOUT;
     let mut got_a = false;
     let mut got_b = false;
@@ -857,13 +982,12 @@ endpoint = "{}"
     };
 
     // Probe until handshake completes
-    let probe = RawCanFrame::new_data(0x100, false, &[0xCA, 0xFE]).unwrap();
-    let probe_can = probe.to_socketcan().unwrap().unwrap();
+    let probe = data_frame(0x100, false, &[0xCA, 0xFE]);
     loop {
-        cli_ext.write_frame(probe_can).await.unwrap();
+        cli_ext.write_frame(probe).await.unwrap();
         if let Ok(Ok(got)) =
             tokio::time::timeout(Duration::from_millis(100), srv_ext.read_frame()).await
-            && RawCanFrame::from_socketcan(&got).unwrap() == Some(probe)
+            && got == probe
         {
             break;
         }
@@ -875,16 +999,10 @@ endpoint = "{}"
     while cli_ext.try_read_frame().is_ok() {}
 
     // Client -> Server: standard reliable data + RTR
-    let std_frame = RawCanFrame::new_data(0x234, false, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
-    let rtr_frame = RawCanFrame::new_remote(0x235, false, 4).unwrap();
-    cli_ext
-        .write_frame(std_frame.to_socketcan().unwrap().unwrap())
-        .await
-        .unwrap();
-    cli_ext
-        .write_frame(rtr_frame.to_socketcan().unwrap().unwrap())
-        .await
-        .unwrap();
+    let std_frame = data_frame(0x234, false, &[1, 2, 3, 4, 5, 6, 7, 8]);
+    let rtr_frame = remote_frame(0x235, false, 4);
+    cli_ext.write_frame(std_frame).await.unwrap();
+    cli_ext.write_frame(rtr_frame).await.unwrap();
 
     let got1 = tokio::time::timeout(TEST_TIMEOUT, srv_ext.read_frame())
         .await
@@ -894,8 +1012,8 @@ endpoint = "{}"
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(RawCanFrame::from_socketcan(&got1).unwrap(), Some(std_frame));
-    assert_eq!(RawCanFrame::from_socketcan(&got2).unwrap(), Some(rtr_frame));
+    assert_eq!(got1, std_frame);
+    assert_eq!(got2, rtr_frame);
 
     // Verify no self-echo back to vcan_cli
     assert!(
@@ -906,20 +1024,14 @@ endpoint = "{}"
     );
 
     // Server -> Client: extended unreliable datagram frame
-    let ext_frame = RawCanFrame::new_data(0x1FF0_1234, true, &[0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
-    srv_ext
-        .write_frame(ext_frame.to_socketcan().unwrap().unwrap())
-        .await
-        .unwrap();
+    let ext_frame = data_frame(0x1FF0_1234, true, &[0xDE, 0xAD, 0xBE, 0xEF]);
+    srv_ext.write_frame(ext_frame).await.unwrap();
 
     let got_ext = tokio::time::timeout(TEST_TIMEOUT, cli_ext.read_frame())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(
-        RawCanFrame::from_socketcan(&got_ext).unwrap(),
-        Some(ext_frame)
-    );
+    assert_eq!(got_ext, ext_frame);
 
     // Verify no self-echo back to vcan_srv
     assert!(
@@ -940,4 +1052,360 @@ endpoint = "{}"
     shutdown_tx.send(true).unwrap();
     client_task.await.unwrap().unwrap();
     server_task.await.unwrap().unwrap();
+}
+
+async fn connect_pair(
+    rules: &str,
+) -> (
+    Arc<Config>,
+    Arc<Config>,
+    quinn::Connection,
+    quinn::Connection,
+) {
+    let server_sk = PrivateKey::generate().unwrap();
+    let client_sk = PrivateKey::generate().unwrap();
+
+    let server_cfg = Arc::new(make_server_config(
+        &server_sk,
+        &["127.0.0.1"],
+        0,
+        &[("client", client_sk.public_key())],
+        rules,
+    ));
+    let srv_ep = make_quinn_endpoint(
+        "127.0.0.1:0".parse().unwrap(),
+        Some(build_server_endpoint_config(&server_cfg).unwrap()),
+        None,
+        None,
+    )
+    .unwrap();
+    let srv_addr = srv_ep.local_addr().unwrap();
+
+    let client_cfg = Arc::new(make_client_config(
+        &client_sk,
+        &server_sk.public_key(),
+        srv_addr,
+        rules,
+    ));
+    let cli_ep = make_quinn_endpoint("127.0.0.1:0".parse().unwrap(), None, None, None).unwrap();
+    let cli_quic_cfg = build_client_endpoint_config(&client_cfg).unwrap();
+
+    let accept_task = tokio::spawn(async move { srv_ep.accept().await.unwrap().await.unwrap() });
+    let cli_conn = cli_ep
+        .connect_with(cli_quic_cfg, srv_addr, "canwire")
+        .unwrap()
+        .await
+        .unwrap();
+    let srv_conn = accept_task.await.unwrap();
+    (server_cfg, client_cfg, srv_conn, cli_conn)
+}
+
+#[tokio::test]
+async fn server_terminates_on_fatal_can_tx_error() {
+    let server_sk = PrivateKey::generate().unwrap();
+    let client_sk = PrivateKey::generate().unwrap();
+    let server_cfg = make_server_config(
+        &server_sk,
+        &["127.0.0.1"],
+        0,
+        &[("client", client_sk.public_key())],
+        "",
+    );
+    let (server_bus, server_ep) = MemoryCanBus::pair(16);
+    let bound_server =
+        BoundServer::bind(server_cfg, server_bus, Arc::new(BridgeStats::default())).unwrap();
+    let server_addr = bound_server.local_addrs()[0];
+
+    // Keep tx_to_bus alive so RX stays blocked while dropping rx_from_bus causes TX to fail
+    let _keep_rx_open = server_ep.tx_to_bus;
+    drop(server_ep.rx_from_bus);
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(bound_server.run(shutdown_rx.clone()));
+
+    let (client_bus, client_ep) = MemoryCanBus::pair(16);
+    let client_task = tokio::spawn(run_client_with_bus(
+        make_client_config(&client_sk, &server_sk.public_key(), server_addr, ""),
+        client_bus,
+        Arc::new(BridgeStats::default()),
+        shutdown_rx,
+    ));
+
+    let probe = data_frame(0x123, false, &[1, 2, 3]);
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    let server_res = loop {
+        let _ = client_ep.tx_to_bus.send(StampedFrame::now(probe)).await;
+        if server_task.is_finished() {
+            break server_task.await.unwrap();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "server did not exit after fatal CAN TX error"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    assert!(
+        matches!(server_res, Err(ServerError::Can(CanError::Closed))),
+        "expected ServerError::Can(Closed), got {server_res:?}"
+    );
+
+    shutdown_tx.send(true).unwrap();
+    let _ = client_task.await;
+}
+
+#[tokio::test]
+async fn stalled_peer_disconnected_on_reliable_tx_overflow() {
+    let (server_cfg, _client_cfg, srv_conn, cli_conn) = connect_pair("").await;
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let srv_stats = Arc::new(BridgeStats::default());
+    let (rx_tx, _rx_rx) = mpsc::channel(16);
+
+    let (handle, runner) = create_peer_session(
+        srv_conn,
+        Arc::clone(&server_cfg),
+        &server_cfg.peers[0],
+        Arc::clone(&srv_stats),
+        Arc::new(ChannelSink(rx_tx)),
+        stop_rx,
+    );
+
+    // Do not start `runner` yet so `reliable_tx` fills immediately and overflows
+    let frame = data_frame(0x100, false, &[0xAA; 8]);
+    for _ in 0..300 {
+        handle.enqueue(StampedFrame::now(frame));
+    }
+
+    assert!(
+        srv_stats.quic_tx_reliable_overflows.load(Ordering::Relaxed) >= 1,
+        "expected reliable TX overflow counter to increment"
+    );
+    let close_err = tokio::time::timeout(TEST_TIMEOUT, cli_conn.closed())
+        .await
+        .expect("client must observe TX overflow close");
+    assert!(
+        matches!(
+            close_err,
+            quinn::ConnectionError::ApplicationClosed(ref close)
+                if close.error_code == CLOSE_CODE_TX_OVERFLOW
+        ),
+        "expected CLOSE_CODE_TX_OVERFLOW, got {close_err:?}"
+    );
+    drop(runner);
+}
+
+#[tokio::test]
+async fn peer_reconnect_supersedes_prior_session_without_dropping_new_one() {
+    let server_sk = PrivateKey::generate().unwrap();
+    let client_sk = PrivateKey::generate().unwrap();
+    let server_cfg = make_server_config(
+        &server_sk,
+        &["127.0.0.1"],
+        0,
+        &[("client", client_sk.public_key())],
+        "",
+    );
+    let (server_bus, mut server_ep) = MemoryCanBus::pair(32);
+    let bound_server =
+        BoundServer::bind(server_cfg, server_bus, Arc::new(BridgeStats::default())).unwrap();
+    let server_addr = bound_server.local_addrs()[0];
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(bound_server.run(shutdown_rx.clone()));
+
+    let cli_cfg = Arc::new(make_client_config(
+        &client_sk,
+        &server_sk.public_key(),
+        server_addr,
+        "",
+    ));
+    let cli_quic_cfg = build_client_endpoint_config(&cli_cfg).unwrap();
+
+    // Open session #1 with client_sk
+    let ep1 = make_quinn_endpoint("127.0.0.1:0".parse().unwrap(), None, None, None).unwrap();
+    let conn1 = ep1
+        .connect_with(cli_quic_cfg.clone(), server_addr, "canwire")
+        .unwrap()
+        .await
+        .unwrap();
+
+    // Open session #2 with the exact same client_sk while session #1 is still alive
+    let ep2 = make_quinn_endpoint("127.0.0.1:0".parse().unwrap(), None, None, None).unwrap();
+    let conn2 = ep2
+        .connect_with(cli_quic_cfg, server_addr, "canwire")
+        .unwrap()
+        .await
+        .unwrap();
+
+    // Session #1 must be closed with CLOSE_CODE_SUPERSEDED
+    let close_err = tokio::time::timeout(TEST_TIMEOUT, conn1.closed())
+        .await
+        .expect("old session must be superseded promptly");
+    assert!(
+        matches!(
+            close_err,
+            quinn::ConnectionError::ApplicationClosed(ref close)
+                if close.error_code == CLOSE_CODE_SUPERSEDED
+        ),
+        "expected CLOSE_CODE_SUPERSEDED, got {close_err:?}"
+    );
+
+    // Session #2 must remain registered and bridge frames cleanly
+    let (rx_tx, mut rx_rx) = mpsc::channel(16);
+    let (handle2, runner2) = create_peer_session(
+        conn2,
+        Arc::clone(&cli_cfg),
+        &cli_cfg.peers[0],
+        Arc::new(BridgeStats::default()),
+        Arc::new(ChannelSink(rx_tx)),
+        shutdown_rx,
+    );
+    let runner2_task = tokio::spawn(runner2);
+
+    let from_cli = data_frame(0x321, false, &[7, 8]);
+    handle2.enqueue(StampedFrame::now(from_cli));
+    assert_eq!(recv_frame(&mut server_ep).await, from_cli);
+
+    let from_srv = data_frame(0x322, false, &[9, 10]);
+    server_ep
+        .tx_to_bus
+        .send(StampedFrame::now(from_srv))
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(TEST_TIMEOUT, rx_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.frame, from_srv);
+
+    shutdown_tx.send(true).unwrap();
+    runner2_task.await.unwrap();
+    server_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn malformed_stream_and_datagram_close_peer_with_protocol_error() {
+    // 1) Truncated header on uni stream
+    let (server_cfg, _client_cfg, srv_conn, cli_conn) = connect_pair("").await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let srv_stats = Arc::new(BridgeStats::default());
+    let (rx_tx, _rx_rx) = mpsc::channel(16);
+    let (_handle, runner) = create_peer_session(
+        srv_conn,
+        Arc::clone(&server_cfg),
+        &server_cfg.peers[0],
+        Arc::clone(&srv_stats),
+        Arc::new(ChannelSink(rx_tx)),
+        stop_rx,
+    );
+    let srv_task = tokio::spawn(runner);
+
+    let mut uni = cli_conn.open_uni().await.unwrap();
+    uni.write_all(&[0x01, 0x02, 0x03]).await.unwrap();
+    uni.finish().unwrap();
+
+    let close_err = tokio::time::timeout(TEST_TIMEOUT, cli_conn.closed())
+        .await
+        .expect("client must observe protocol error on truncated stream");
+    assert!(
+        matches!(
+            close_err,
+            quinn::ConnectionError::ApplicationClosed(ref close)
+                if close.error_code == CLOSE_CODE_PROTOCOL_ERROR
+        ),
+        "expected CLOSE_CODE_PROTOCOL_ERROR, got {close_err:?}"
+    );
+    assert_eq!(srv_stats.quic_rx_malformed.load(Ordering::Relaxed), 1);
+    let _ = stop_tx.send(true);
+    srv_task.await.unwrap();
+
+    // 2) Malformed datagram (reserved flag bits)
+    let (server_cfg, _client_cfg, srv_conn, cli_conn) = connect_pair("").await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let srv_stats = Arc::new(BridgeStats::default());
+    let (rx_tx, _rx_rx) = mpsc::channel(16);
+    let (_handle, runner) = create_peer_session(
+        srv_conn,
+        Arc::clone(&server_cfg),
+        &server_cfg.peers[0],
+        Arc::clone(&srv_stats),
+        Arc::new(ChannelSink(rx_tx)),
+        stop_rx,
+    );
+    let srv_task = tokio::spawn(runner);
+
+    let mut bad_dgram = [0u8; 12];
+    bad_dgram[10] = 0x80; // reserved flag bit
+    cli_conn
+        .send_datagram(bytes::Bytes::copy_from_slice(&bad_dgram))
+        .unwrap();
+
+    let close_err = tokio::time::timeout(TEST_TIMEOUT, cli_conn.closed())
+        .await
+        .expect("client must observe protocol error on malformed datagram");
+    assert!(
+        matches!(
+            close_err,
+            quinn::ConnectionError::ApplicationClosed(ref close)
+                if close.error_code == CLOSE_CODE_PROTOCOL_ERROR
+        ),
+        "expected CLOSE_CODE_PROTOCOL_ERROR, got {close_err:?}"
+    );
+    assert_eq!(srv_stats.quic_rx_malformed.load(Ordering::Relaxed), 1);
+    let _ = stop_tx.send(true);
+    srv_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn reset_reliable_stream_closes_peer_instead_of_blackholing() {
+    let (server_cfg, _client_cfg, srv_conn, cli_conn) = connect_pair("").await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let srv_stats = Arc::new(BridgeStats::default());
+    let (rx_tx, _rx_rx) = mpsc::channel(16);
+    let (srv_handle, srv_runner) = create_peer_session(
+        srv_conn,
+        Arc::clone(&server_cfg),
+        &server_cfg.peers[0],
+        Arc::clone(&srv_stats),
+        Arc::new(ChannelSink(rx_tx)),
+        stop_rx,
+    );
+    let srv_task = tokio::spawn(srv_runner);
+
+    // Trigger opening of the reliable uni stream and immediately stop receiving it on client
+    let f = data_frame(0x100, false, &[1, 2, 3, 4]);
+    srv_handle.enqueue(StampedFrame::now(f));
+    let mut recv_stream = tokio::time::timeout(TEST_TIMEOUT, cli_conn.accept_uni())
+        .await
+        .unwrap()
+        .unwrap();
+    recv_stream.stop(0u32.into()).unwrap();
+
+    // Subsequent reliable frames must cause the sender to close the connection rather than hang
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    let closed_fut = cli_conn.closed();
+    tokio::pin!(closed_fut);
+    let close_err = loop {
+        srv_handle.enqueue(StampedFrame::now(f));
+        tokio::select! {
+            err = &mut closed_fut => break err,
+            () = tokio::time::sleep(Duration::from_millis(20)) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "connection stayed open after reliable stream reset"
+                );
+            }
+        }
+    };
+
+    assert!(
+        matches!(
+            close_err,
+            quinn::ConnectionError::ApplicationClosed(ref close)
+                if close.error_code == CLOSE_CODE_PROTOCOL_ERROR
+        ),
+        "expected CLOSE_CODE_PROTOCOL_ERROR, got {close_err:?}"
+    );
+    let _ = stop_tx.send(true);
+    srv_task.await.unwrap();
 }

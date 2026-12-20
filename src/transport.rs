@@ -25,15 +25,19 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinSet;
 use zerocopy::FromBytes as _;
 
-use crate::can::{CanTxCounters, RawCanFrame, StampedFrame};
+use crate::can::{
+    CanBus, CanError, CanTxCounters, StampedFrame, can_frame_from_wire_parts, can_frame_id,
+    can_frame_to_wire,
+};
 use crate::config::{
     Config, CongestionControl, Dscp, InterfaceConfig, MatchedRule, PeerConfig, RecvPolicy, SendMode,
 };
 use crate::crypto::{CryptoError, build_quinn_client_config, build_quinn_server_config};
 use crate::wire::{
-    DatagramBatcher, FlowDecision, FlowTracker, FrameHeader, HEADER_LEN, MAX_FD_DATA_LEN,
-    WireFrame, unpack_datagram_batch,
+    DatagramBatcher, FlowDecision, FlowTracker, FrameFlags, FrameHeader, HEADER_LEN,
+    MAX_FD_DATA_LEN, WireFrame, unpack_datagram_batch,
 };
+use socketcan::CanFrame;
 
 /// Bound on QUIC datagram send/receive queues to prevent bufferbloat.
 const DATAGRAM_BUFFER_BYTES: usize = 64 * 1024;
@@ -155,7 +159,7 @@ pub fn build_transport_config(
 ) -> Result<Arc<TransportConfig>, TransportError> {
     let mut transport = TransportConfig::default();
 
-    let idle = IdleTimeout::try_from(Duration::from_millis(iface.idle_timeout_ms))
+    let idle = IdleTimeout::try_from(Duration::from_millis(iface.idle_timeout_ms.get()))
         .map_err(|e| TransportError::InvalidParameter(format!("idle_timeout_ms: {e}")))?;
     transport.max_idle_timeout(Some(idle));
 
@@ -186,8 +190,8 @@ pub fn build_transport_config(
     transport.datagram_send_buffer_size(DATAGRAM_BUFFER_BYTES);
     transport.datagram_receive_buffer_size(Some(DATAGRAM_BUFFER_BYTES));
 
-    let max_uni =
-        u32::try_from(iface.max_flows.min(usize::from(u16::MAX))).unwrap_or(u32::from(u16::MAX));
+    let max_uni = u32::try_from(iface.max_flows.get().min(usize::from(u16::MAX)))
+        .unwrap_or(u32::from(u16::MAX));
     transport.max_concurrent_uni_streams(VarInt::from_u32(max_uni));
     transport.max_concurrent_bidi_streams(VarInt::from_u32(0));
 
@@ -210,118 +214,95 @@ pub fn build_client_endpoint_config(cfg: &Config) -> Result<ClientConfig, Transp
     Ok(client_cfg)
 }
 
-/// Shared atomic telemetry counters for a running server or client bridge.
-#[derive(Debug, Default)]
-pub struct BridgeStats {
-    pub can_tx: CanTxCounters,
-    pub can_rx_frames: AtomicU64,
-    pub can_rx_offline_drops: AtomicU64,
-
-    pub quic_tx_reliable_frames: AtomicU64,
-    pub quic_tx_unreliable_frames: AtomicU64,
-    pub quic_tx_datagrams: AtomicU64,
-    pub quic_tx_datagram_drops: AtomicU64,
-    pub quic_tx_expired_drops: AtomicU64,
-    pub quic_tx_unreliable_queue_drops: AtomicU64,
-    pub quic_tx_reliable_overflows: AtomicU64,
-    pub quic_tx_flow_full_drops: AtomicU64,
-
-    pub quic_rx_reliable_frames: AtomicU64,
-    pub quic_rx_unreliable_frames: AtomicU64,
-    pub quic_rx_datagrams: AtomicU64,
-    pub quic_rx_stale_drops: AtomicU64,
-    pub quic_rx_flow_full_drops: AtomicU64,
-    pub quic_rx_malformed: AtomicU64,
-}
-
-/// Point-in-time snapshot of [`BridgeStats`].
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct BridgeStatsSnapshot {
-    pub can_rx_frames: u64,
-    pub can_rx_offline_drops: u64,
-    pub can_tx_frames: u64,
-    pub can_tx_enobufs_retries: u64,
-    pub can_tx_expired_drops: u64,
-    pub quic_tx_reliable_frames: u64,
-    pub quic_tx_unreliable_frames: u64,
-    pub quic_tx_datagrams: u64,
-    pub quic_tx_datagram_drops: u64,
-    pub quic_tx_expired_drops: u64,
-    pub quic_tx_unreliable_queue_drops: u64,
-    pub quic_tx_reliable_overflows: u64,
-    pub quic_tx_flow_full_drops: u64,
-    pub quic_rx_reliable_frames: u64,
-    pub quic_rx_unreliable_frames: u64,
-    pub quic_rx_datagrams: u64,
-    pub quic_rx_stale_drops: u64,
-    pub quic_rx_flow_full_drops: u64,
-    pub quic_rx_malformed: u64,
-}
-
-impl BridgeStats {
-    pub fn snapshot(&self) -> BridgeStatsSnapshot {
-        BridgeStatsSnapshot {
-            can_rx_frames: self.can_rx_frames.load(Ordering::Relaxed),
-            can_rx_offline_drops: self.can_rx_offline_drops.load(Ordering::Relaxed),
-            can_tx_frames: self.can_tx.tx_frames.load(Ordering::Relaxed),
-            can_tx_enobufs_retries: self.can_tx.enobufs_retries.load(Ordering::Relaxed),
-            can_tx_expired_drops: self.can_tx.expired_drops.load(Ordering::Relaxed),
-            quic_tx_reliable_frames: self.quic_tx_reliable_frames.load(Ordering::Relaxed),
-            quic_tx_unreliable_frames: self.quic_tx_unreliable_frames.load(Ordering::Relaxed),
-            quic_tx_datagrams: self.quic_tx_datagrams.load(Ordering::Relaxed),
-            quic_tx_datagram_drops: self.quic_tx_datagram_drops.load(Ordering::Relaxed),
-            quic_tx_expired_drops: self.quic_tx_expired_drops.load(Ordering::Relaxed),
-            quic_tx_unreliable_queue_drops: self
-                .quic_tx_unreliable_queue_drops
-                .load(Ordering::Relaxed),
-            quic_tx_reliable_overflows: self.quic_tx_reliable_overflows.load(Ordering::Relaxed),
-            quic_tx_flow_full_drops: self.quic_tx_flow_full_drops.load(Ordering::Relaxed),
-            quic_rx_reliable_frames: self.quic_rx_reliable_frames.load(Ordering::Relaxed),
-            quic_rx_unreliable_frames: self.quic_rx_unreliable_frames.load(Ordering::Relaxed),
-            quic_rx_datagrams: self.quic_rx_datagrams.load(Ordering::Relaxed),
-            quic_rx_stale_drops: self.quic_rx_stale_drops.load(Ordering::Relaxed),
-            quic_rx_flow_full_drops: self.quic_rx_flow_full_drops.load(Ordering::Relaxed),
-            quic_rx_malformed: self.quic_rx_malformed.load(Ordering::Relaxed),
+macro_rules! define_bridge_stats {
+    ($($field:ident => $label:literal),* $(,)?) => {
+        /// Shared atomic telemetry counters for a running server or client bridge.
+        #[derive(Debug, Default)]
+        pub struct BridgeStats {
+            pub can_tx: CanTxCounters,
+            $(pub $field: AtomicU64,)*
         }
-    }
+
+        /// Point-in-time snapshot of [`BridgeStats`].
+        #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+        pub struct BridgeStatsSnapshot {
+            pub can_tx_frames: u64,
+            pub can_tx_enobufs_retries: u64,
+            pub can_tx_expired_drops: u64,
+            $(pub $field: u64,)*
+        }
+
+        impl BridgeStats {
+            pub fn snapshot(&self) -> BridgeStatsSnapshot {
+                BridgeStatsSnapshot {
+                    can_tx_frames: self.can_tx.tx_frames.load(Ordering::Relaxed),
+                    can_tx_enobufs_retries: self.can_tx.enobufs_retries.load(Ordering::Relaxed),
+                    can_tx_expired_drops: self.can_tx.expired_drops.load(Ordering::Relaxed),
+                    $($field: self.$field.load(Ordering::Relaxed),)*
+                }
+            }
+        }
+
+        impl fmt::Display for BridgeStatsSnapshot {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(
+                    f,
+                    "can_tx={} enobufs_retries={} can_tx_expired={}",
+                    self.can_tx_frames,
+                    self.can_tx_enobufs_retries,
+                    self.can_tx_expired_drops,
+                )?;
+                $(write!(f, concat!(" ", $label, "={}"), self.$field)?;)*
+                Ok(())
+            }
+        }
+    };
 }
 
-impl fmt::Display for BridgeStatsSnapshot {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "can_rx={} can_tx={} enobufs_retries={} can_tx_expired={} offline_drops={} \
-             quic_tx_rel={} quic_tx_unrel={} quic_tx_dgrams={} quic_tx_drops(dgram={},exp={},qfull={},rel_ovf={},flow_full={}) \
-             quic_rx_rel={} quic_rx_unrel={} quic_rx_dgrams={} quic_rx_drops(stale={},flow_full={},malformed={})",
-            self.can_rx_frames,
-            self.can_tx_frames,
-            self.can_tx_enobufs_retries,
-            self.can_tx_expired_drops,
-            self.can_rx_offline_drops,
-            self.quic_tx_reliable_frames,
-            self.quic_tx_unreliable_frames,
-            self.quic_tx_datagrams,
-            self.quic_tx_datagram_drops,
-            self.quic_tx_expired_drops,
-            self.quic_tx_unreliable_queue_drops,
-            self.quic_tx_reliable_overflows,
-            self.quic_tx_flow_full_drops,
-            self.quic_rx_reliable_frames,
-            self.quic_rx_unreliable_frames,
-            self.quic_rx_datagrams,
-            self.quic_rx_stale_drops,
-            self.quic_rx_flow_full_drops,
-            self.quic_rx_malformed,
-        )
-    }
+define_bridge_stats! {
+    can_rx_frames => "can_rx",
+    can_rx_offline_drops => "offline_drops",
+    quic_tx_reliable_frames => "quic_tx_rel",
+    quic_tx_unreliable_frames => "quic_tx_unrel",
+    quic_tx_datagrams => "quic_tx_dgrams",
+    quic_tx_datagram_drops => "quic_tx_dgram_drops",
+    quic_tx_expired_drops => "quic_tx_exp_drops",
+    quic_tx_unreliable_queue_drops => "quic_tx_qfull_drops",
+    quic_tx_reliable_overflows => "quic_tx_rel_ovf",
+    quic_tx_flow_full_drops => "quic_tx_flow_full",
+    quic_rx_reliable_frames => "quic_rx_rel",
+    quic_rx_unreliable_frames => "quic_rx_unrel",
+    quic_rx_datagrams => "quic_rx_dgrams",
+    quic_rx_stale_drops => "quic_rx_stale_drops",
+    quic_rx_flow_full_drops => "quic_rx_flow_full",
+    quic_rx_malformed => "quic_rx_malformed",
 }
 
 /// Frame received from a remote QUIC peer and accepted by receiver policy.
 #[derive(Copy, Clone, Debug)]
 pub struct IncomingFrame {
-    pub frame: RawCanFrame,
+    pub frame: CanFrame,
     pub reliable: bool,
     pub deadline: Option<Instant>,
+}
+
+/// Drain received frames and transmit them onto the local CAN bus, reporting any fatal error.
+pub async fn run_can_tx_loop<B: CanBus>(
+    bus: Arc<B>,
+    stats: Arc<BridgeStats>,
+    mut rx: mpsc::Receiver<IncomingFrame>,
+    bus_err_tx: mpsc::Sender<CanError>,
+) {
+    while let Some(item) = rx.recv().await {
+        if let Err(err) = bus
+            .send_frame(&item.frame, item.deadline, &stats.can_tx)
+            .await
+        {
+            tracing::error!(error = %err, "fatal SocketCAN TX error");
+            let _ = bus_err_tx.try_send(err);
+            return;
+        }
+    }
 }
 
 /// Sink that consumes frames received from a QUIC peer connection.
@@ -386,7 +367,7 @@ impl FlowRouter {
 
 #[derive(Copy, Clone, Debug)]
 struct QueuedUnreliable {
-    frame: RawCanFrame,
+    frame: CanFrame,
     received_at: Instant,
     rule_index: Option<usize>,
     group_key: u32,
@@ -395,7 +376,7 @@ struct QueuedUnreliable {
 
 #[derive(Copy, Clone, Debug)]
 struct QueuedReliable {
-    frame: RawCanFrame,
+    frame: CanFrame,
     rule_index: Option<usize>,
     group_key: u32,
     priority: i32,
@@ -454,7 +435,7 @@ impl UnreliableRing {
 pub struct PeerHandle {
     conn: Connection,
     config: Arc<Config>,
-    peer_default: MatchedRule<'static>,
+    peer_default: MatchedRule,
     stats: Arc<BridgeStats>,
     unreliable: Arc<UnreliableRing>,
     reliable_tx: mpsc::Sender<QueuedReliable>,
@@ -468,10 +449,9 @@ impl PeerHandle {
     ///   than blocking the CAN bus reader or building unbounded latency.
     pub fn enqueue(&self, stamped: StampedFrame) {
         let frame = stamped.frame;
-        let matched =
-            self.config
-                .match_rule_or(self.peer_default, frame.is_extended(), frame.can_id);
-        let group_key = matched.group_mask.map_or(0, |mask| frame.can_id & mask);
+        let (is_ext, can_id) = can_frame_id(&frame);
+        let matched = self.config.match_rule_or(self.peer_default, is_ext, can_id);
+        let group_key = matched.group_mask.map_or(0, |mask| can_id & mask);
 
         match matched.send_mode {
             SendMode::Unreliable => {
@@ -480,7 +460,7 @@ impl PeerHandle {
                     received_at: stamped.received_at,
                     rule_index: matched.index,
                     group_key,
-                    max_age: matched.max_age_ms.map(Duration::from_millis),
+                    max_age: matched.max_age_ms.map(|ms| Duration::from_millis(ms.get())),
                 };
                 if self.unreliable.push(item) {
                     self.stats
@@ -508,14 +488,6 @@ impl PeerHandle {
                 }
             }
         }
-    }
-
-    pub fn connection(&self) -> &Connection {
-        &self.conn
-    }
-
-    pub fn rtt(&self) -> Duration {
-        self.conn.rtt()
     }
 
     pub fn close(&self, code: VarInt, reason: &[u8]) {
@@ -563,15 +535,16 @@ pub fn create_peer_session<S: IncomingFrameSink>(
 async fn run_peer_connection<S: IncomingFrameSink>(
     conn: Connection,
     config: Arc<Config>,
-    peer_default: MatchedRule<'static>,
+    peer_default: MatchedRule,
     stats: Arc<BridgeStats>,
     sink: Arc<S>,
     unreliable: Arc<UnreliableRing>,
     reliable_rx: mpsc::Receiver<QueuedReliable>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let router = Arc::new(Mutex::new(FlowRouter::new(config.interface.max_flows)));
-    let tracker = Arc::new(Mutex::new(FlowTracker::new(config.interface.max_flows)));
+    let max_flows = config.interface.max_flows.get();
+    let router = Arc::new(Mutex::new(FlowRouter::new(max_flows)));
+    let tracker = Arc::new(Mutex::new(FlowTracker::new(max_flows)));
 
     let mut tasks = JoinSet::new();
 
@@ -618,24 +591,13 @@ async fn run_peer_connection<S: IncomingFrameSink>(
         reason = &mut closed_fut => {
             tracing::debug!(remote = %conn.remote_address(), %reason, "QUIC connection closed");
         }
-        () = wait_for_shutdown(&mut shutdown) => {
+        _ = shutdown.wait_for(|&stop| stop) => {
             conn.close(CLOSE_CODE_SHUTDOWN, b"shutdown");
         }
     }
 
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
-}
-
-async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
-    if *shutdown.borrow() {
-        return;
-    }
-    while shutdown.changed().await.is_ok() {
-        if *shutdown.borrow() {
-            return;
-        }
-    }
 }
 
 async fn run_unreliable_tx(
@@ -681,7 +643,7 @@ async fn run_unreliable_tx(
                 continue;
             };
 
-            let wire = match item.frame.to_wire(flow_id, seq) {
+            let wire = match can_frame_to_wire(&item.frame, flow_id, seq) {
                 Ok(w) => w,
                 Err(err) => {
                     tracing::warn!(error = %err, "failed to encode unreliable CAN frame");
@@ -761,7 +723,7 @@ async fn run_reliable_tx(
             continue;
         };
 
-        let wire = match item.frame.to_wire(flow_id, seq) {
+        let wire = match can_frame_to_wire(&item.frame, flow_id, seq) {
             Ok(w) => w,
             Err(err) => {
                 tracing::warn!(error = %err, "failed to encode reliable CAN frame");
@@ -795,7 +757,15 @@ async fn run_reliable_tx(
                 conn.close(CLOSE_CODE_TX_OVERFLOW, b"reliable flow overflow");
                 break;
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => break,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                tracing::warn!(
+                    remote = %conn.remote_address(),
+                    flow_id,
+                    "reliable flow writer stopped; closing peer connection"
+                );
+                conn.close(CLOSE_CODE_PROTOCOL_ERROR, b"reliable flow closed");
+                break;
+            }
         }
     }
 
@@ -820,6 +790,7 @@ async fn run_reliable_flow_writer(
                 error = %err,
                 "failed to open reliable uni stream"
             );
+            conn.close(CLOSE_CODE_PROTOCOL_ERROR, b"reliable stream open failed");
             return;
         }
     };
@@ -851,6 +822,7 @@ async fn run_reliable_flow_writer(
                 error = %err,
                 "reliable uni stream write failed"
             );
+            conn.close(CLOSE_CODE_PROTOCOL_ERROR, b"reliable stream write failed");
             return;
         }
 
@@ -865,7 +837,7 @@ async fn run_reliable_flow_writer(
 async fn run_datagram_rx<S: IncomingFrameSink>(
     conn: Connection,
     config: Arc<Config>,
-    peer_default: MatchedRule<'static>,
+    peer_default: MatchedRule,
     tracker: Arc<Mutex<FlowTracker>>,
     stats: Arc<BridgeStats>,
     sink: Arc<S>,
@@ -892,9 +864,18 @@ async fn run_datagram_rx<S: IncomingFrameSink>(
 
         let now = Instant::now();
         for wire in frames {
-            if let Some(incoming) =
-                apply_recv_policy(&wire, false, now, &config, peer_default, &tracker, &stats)
-            {
+            let flags = FrameFlags::from_bits_truncate(wire.header.flags);
+            if let Some(incoming) = apply_recv_policy(
+                wire.header,
+                flags,
+                wire.payload(),
+                false,
+                now,
+                &config,
+                peer_default,
+                &tracker,
+                &stats,
+            ) {
                 stats
                     .quic_rx_unreliable_frames
                     .fetch_add(1, Ordering::Relaxed);
@@ -907,7 +888,7 @@ async fn run_datagram_rx<S: IncomingFrameSink>(
 async fn run_stream_accept_rx<S: IncomingFrameSink>(
     conn: Connection,
     config: Arc<Config>,
-    peer_default: MatchedRule<'static>,
+    peer_default: MatchedRule,
     tracker: Arc<Mutex<FlowTracker>>,
     stats: Arc<BridgeStats>,
     sink: Arc<S>,
@@ -939,7 +920,7 @@ async fn run_stream_reader<S: IncomingFrameSink>(
     conn: Connection,
     mut stream: RecvStream,
     config: Arc<Config>,
-    peer_default: MatchedRule<'static>,
+    peer_default: MatchedRule,
     tracker: Arc<Mutex<FlowTracker>>,
     stats: Arc<BridgeStats>,
     sink: Arc<S>,
@@ -1001,22 +982,18 @@ async fn run_stream_reader<S: IncomingFrameSink>(
             }
         }
 
-        let Ok(wire) = WireFrame::new(
-            header.can_id(),
-            header.seq(),
-            header.flow_id(),
+        let now = Instant::now();
+        if let Some(incoming) = apply_recv_policy(
+            header,
             flags,
             &payload_buf[..payload_len],
-        ) else {
-            stats.quic_rx_malformed.fetch_add(1, Ordering::Relaxed);
-            conn.close(CLOSE_CODE_PROTOCOL_ERROR, b"invalid wire frame");
-            return;
-        };
-
-        let now = Instant::now();
-        if let Some(incoming) =
-            apply_recv_policy(&wire, true, now, &config, peer_default, &tracker, &stats)
-        {
+            true,
+            now,
+            &config,
+            peer_default,
+            &tracker,
+            &stats,
+        ) {
             stats
                 .quic_rx_reliable_frames
                 .fetch_add(1, Ordering::Relaxed);
@@ -1025,22 +1002,26 @@ async fn run_stream_reader<S: IncomingFrameSink>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_recv_policy(
-    wire: &WireFrame,
+    header: FrameHeader,
+    flags: FrameFlags,
+    payload: &[u8],
     reliable: bool,
     now: Instant,
     config: &Config,
-    peer_default: MatchedRule<'static>,
+    peer_default: MatchedRule,
     tracker: &Mutex<FlowTracker>,
     stats: &BridgeStats,
 ) -> Option<IncomingFrame> {
-    let raw = RawCanFrame::from_wire(wire).ok()?;
-    let matched = config.match_rule_or(peer_default, raw.is_extended(), raw.can_id);
+    let frame = can_frame_from_wire_parts(header, flags, payload).ok()??;
+    let (is_ext, can_id) = can_frame_id(&frame);
+    let matched = config.match_rule_or(peer_default, is_ext, can_id);
 
     if matched.recv_policy == RecvPolicy::DropOld {
         let decision = {
             let mut t = tracker.lock().unwrap_or_else(PoisonError::into_inner);
-            t.check_and_update(wire.header.flow_id(), wire.header.seq())
+            t.check_and_update(header.flow_id(), header.seq())
         };
         match decision {
             FlowDecision::Accept => {}
@@ -1060,11 +1041,13 @@ fn apply_recv_policy(
     let deadline = if reliable {
         None
     } else {
-        matched.max_age_ms.map(|ms| now + Duration::from_millis(ms))
+        matched
+            .max_age_ms
+            .map(|ms| now + Duration::from_millis(ms.get()))
     };
 
     Some(IncomingFrame {
-        frame: raw,
+        frame,
         reliable,
         deadline,
     })
