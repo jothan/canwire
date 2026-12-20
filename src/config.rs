@@ -345,10 +345,6 @@ fn default_max_flows() -> usize {
     DEFAULT_MAX_FLOWS
 }
 
-fn default_allow_all() -> Vec<CanFilter> {
-    vec![CanFilter::Any]
-}
-
 fn deserialize_private_key<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<PrivateKey, D::Error> {
@@ -431,28 +427,6 @@ pub struct PeerConfig {
     #[serde(deserialize_with = "deserialize_public_key")]
     pub public_key: PublicKey,
     pub endpoint: Option<EndpointAddr>,
-    #[serde(
-        default = "default_allow_all",
-        deserialize_with = "deserialize_filter_one_or_many"
-    )]
-    pub allow_tx: Vec<CanFilter>,
-    #[serde(
-        default = "default_allow_all",
-        deserialize_with = "deserialize_filter_one_or_many"
-    )]
-    pub allow_rx: Vec<CanFilter>,
-}
-
-impl PeerConfig {
-    /// Check whether this peer is permitted to transmit `(is_ext, can_id)`.
-    pub fn allows_tx(&self, is_ext: bool, can_id: u32) -> bool {
-        self.allow_tx.iter().any(|f| f.matches(is_ext, can_id))
-    }
-
-    /// Check whether this peer is permitted to receive `(is_ext, can_id)`.
-    pub fn allows_rx(&self, is_ext: bool, can_id: u32) -> bool {
-        self.allow_rx.iter().any(|f| f.matches(is_ext, can_id))
-    }
 }
 
 /// `[[rule]]` section configuration.
@@ -810,14 +784,10 @@ dscp = "EF" # Expedited Forwarding
 [[peer]]
 name = "controller"
 public_key = "{}"
-allow_tx = ["std:*", "ext:0x1FFC0000/0x1FFC0000"]
-allow_rx = ["*"]
 
 [[peer]]
 name = "monitor"
 public_key = "{}"
-allow_tx = []
-allow_rx = "std:*"
 
 [[rule]]
 match = "std:*"
@@ -852,14 +822,6 @@ priority = 10
         assert_eq!(cfg.interface.listen_port, Some(51821));
         assert_eq!(cfg.interface.dscp.unwrap().to_tos_byte(), 46 << 2);
         assert_eq!(cfg.peers.len(), 2);
-
-        // ACL checks
-        assert!(cfg.peers[0].allows_tx(false, 0x3F0));
-        assert!(cfg.peers[0].allows_tx(true, 0x1FFCC001));
-        assert!(!cfg.peers[0].allows_tx(true, 0x00100000));
-        assert!(!cfg.peers[1].allows_tx(false, 0x3F0));
-        assert!(cfg.peers[1].allows_rx(false, 0x3F0));
-        assert!(!cfg.peers[1].allows_rx(true, 0x3F0));
 
         // First-match rule evaluation
         let r0 = cfg.match_rule(false, 0x100);

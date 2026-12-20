@@ -8,13 +8,18 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 use std::io::{self, Read as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
+use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 use zeroize::Zeroizing;
 
-use canwire::config::{Config, check_file_permissions};
+use canwire::client::run_client;
+use canwire::config::{Config, Mode, check_file_permissions};
 use canwire::crypto::PrivateKey;
+use canwire::server::run_server;
+use canwire::transport::BridgeStats;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -97,8 +102,94 @@ fn run(cli: Cli) -> Result<(), String> {
             if let Some(warning) = check_file_permissions(&config).map_err(|e| e.to_string())? {
                 tracing::warn!("{warning}");
             }
-            let _cfg = Config::from_file(&config).map_err(|e| e.to_string())?;
-            Err("bridge runtime (`canwire up`) is scheduled for Phase 2".into())
+            let cfg = Config::from_file(&config).map_err(|e| e.to_string())?;
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("failed to start async runtime: {e}"))?;
+            runtime.block_on(run_bridge(cfg))
         }
     }
+}
+
+async fn run_bridge(cfg: Config) -> Result<(), String> {
+    let stats = Arc::new(BridgeStats::default());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let signal_stats = Arc::clone(&stats);
+    let signal_task = tokio::spawn(async move {
+        handle_signals(shutdown_tx, signal_stats).await;
+    });
+
+    let result = match cfg.interface.mode {
+        Mode::Server => run_server(cfg, Arc::clone(&stats), shutdown_rx)
+            .await
+            .map_err(|e| e.to_string()),
+        Mode::Client => run_client(cfg, Arc::clone(&stats), shutdown_rx)
+            .await
+            .map_err(|e| e.to_string()),
+    };
+
+    signal_task.abort();
+    let _ = signal_task.await;
+    result
+}
+
+#[cfg(unix)]
+async fn handle_signals(shutdown_tx: watch::Sender<bool>, stats: Arc<BridgeStats>) {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut sigterm = match signal(SignalKind::terminate()) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to register SIGTERM handler");
+            None
+        }
+    };
+    let mut sigusr1 = match signal(SignalKind::user_defined1()) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to register SIGUSR1 handler");
+            None
+        }
+    };
+
+    loop {
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                if let Err(err) = res {
+                    tracing::warn!(error = %err, "SIGINT handler error");
+                }
+                tracing::info!("received SIGINT; shutting down");
+                let _ = shutdown_tx.send(true);
+                return;
+            }
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await
+                } else {
+                    std::future::pending::<Option<()>>().await
+                }
+            } => {
+                tracing::info!("received SIGTERM; shutting down");
+                let _ = shutdown_tx.send(true);
+                return;
+            }
+            _ = async {
+                if let Some(ref mut s) = sigusr1 {
+                    s.recv().await
+                } else {
+                    std::future::pending::<Option<()>>().await
+                }
+            } => {
+                tracing::info!(stats = %stats.snapshot(), "bridge stats (SIGUSR1)");
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+async fn handle_signals(shutdown_tx: watch::Sender<bool>, _stats: Arc<BridgeStats>) {
+    let _ = tokio::signal::ctrl_c().await;
+    let _ = shutdown_tx.send(true);
 }
