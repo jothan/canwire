@@ -1,18 +1,19 @@
 // SPDX-FileCopyrightText: 2026 Jonathan Bastien-Filiatrault <joe@x2a.org>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! WireGuard-style INI configuration parser, CAN ID+mask matching, and validation.
+//! TOML configuration loader, CAN ID+mask matching, and validation.
 
 use std::collections::HashSet;
 use std::fmt;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 
-use ini_core::{Item, Parser};
+use serde::Deserialize;
+use serde::de::{self, Deserializer};
 use thiserror::Error;
 
-use crate::crypto::{CryptoError, PrivateKey, PublicKey};
+use crate::crypto::{PrivateKey, PublicKey};
 use crate::wire::{DEFAULT_MAX_FLOWS, EXT_ID_MAX, STD_ID_MAX};
 
 /// Maximum Linux network interface name length (`IFNAMSIZ - 1`).
@@ -28,7 +29,8 @@ pub const DEFAULT_KEEP_ALIVE_MS: u64 = 1_000;
 pub const DEFAULT_MAX_ACK_DELAY_MS: u64 = 2;
 
 /// Operating mode of a CANwire instance.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Mode {
     Server,
     Client,
@@ -44,7 +46,8 @@ impl fmt::Display for Mode {
 }
 
 /// Sender-side QUIC transport mode for frames matching a rule.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum SendMode {
     /// Dedicated per-flow unidirectional QUIC stream (lossless, ordered within flow).
     #[default]
@@ -54,7 +57,8 @@ pub enum SendMode {
 }
 
 /// Receiver-side handling policy for incoming frames matching a rule.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum RecvPolicy {
     /// Deliver every received frame immediately, even if out of order.
     #[default]
@@ -64,10 +68,12 @@ pub enum RecvPolicy {
 }
 
 /// QUIC congestion controller selection.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum CongestionControl {
     #[default]
     Bbr,
+    #[serde(alias = "newreno")]
     NewReno,
     Cubic,
 }
@@ -84,6 +90,10 @@ impl Dscp {
 
     pub const fn raw(self) -> u8 {
         self.0
+    }
+
+    pub fn from_raw(val: u8) -> Option<Self> {
+        if val <= 63 { Some(Self(val)) } else { None }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
@@ -115,7 +125,24 @@ impl Dscp {
                 u8::try_from(num).ok()?
             }
         };
-        if val <= 63 { Some(Self(val)) } else { None }
+        Self::from_raw(val)
+    }
+}
+
+impl<'de> Deserialize<'de> for Dscp {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum RawDscp {
+            Name(String),
+            Num(u8),
+        }
+        match RawDscp::deserialize(deserializer)? {
+            RawDscp::Name(s) => Self::parse(&s)
+                .ok_or_else(|| de::Error::custom(format!("unrecognized DSCP value '{s}'"))),
+            RawDscp::Num(n) => Self::from_raw(n)
+                .ok_or_else(|| de::Error::custom(format!("DSCP value {n} out of range 0..=63"))),
+        }
     }
 }
 
@@ -203,40 +230,216 @@ impl CanFilter {
     }
 }
 
-/// `[Interface]` section configuration.
-#[derive(Clone, Debug)]
+impl<'de> Deserialize<'de> for CanFilter {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Self::parse(&s).map_err(de::Error::custom)
+    }
+}
+
+/// Client target endpoint (`ip:port`, `[ipv6]:port`, or `hostname:port`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EndpointAddr {
+    Socket(SocketAddr),
+    Host { host: String, port: u16 },
+}
+
+impl EndpointAddr {
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let spec = spec.trim();
+        if let Ok(addr) = spec.parse::<SocketAddr>() {
+            if addr.port() == 0 {
+                return Err(format!("endpoint port must be non-zero in '{spec}'"));
+            }
+            return Ok(Self::Socket(addr));
+        }
+
+        let (host, port_str) = spec.rsplit_once(':').ok_or_else(|| {
+            format!("invalid endpoint '{spec}': expected 'host:port' or '[ipv6]:port'")
+        })?;
+        if host.is_empty()
+            || host.contains('[')
+            || host.contains(']')
+            || host.chars().any(char::is_whitespace)
+        {
+            return Err(format!("invalid endpoint host '{host}' in '{spec}'"));
+        }
+        let port: u16 = port_str
+            .parse()
+            .map_err(|e| format!("invalid endpoint port '{port_str}' in '{spec}': {e}"))?;
+        if port == 0 {
+            return Err(format!("endpoint port must be non-zero in '{spec}'"));
+        }
+        Ok(Self::Host {
+            host: host.to_string(),
+            port,
+        })
+    }
+
+    pub fn host_str(&self) -> String {
+        match self {
+            Self::Socket(addr) => addr.ip().to_string(),
+            Self::Host { host, .. } => host.clone(),
+        }
+    }
+
+    pub fn port(&self) -> u16 {
+        match self {
+            Self::Socket(addr) => addr.port(),
+            Self::Host { port, .. } => *port,
+        }
+    }
+}
+
+impl fmt::Display for EndpointAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Socket(addr) => write!(f, "{addr}"),
+            Self::Host { host, port } => write!(f, "{host}:{port}"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for EndpointAddr {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Self::parse(&s).map_err(de::Error::custom)
+    }
+}
+
+fn default_listen_addrs() -> Vec<IpAddr> {
+    vec![
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    ]
+}
+
+fn deserialize_ip_one_or_many<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<IpAddr>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(IpAddr),
+        Many(Vec<IpAddr>),
+    }
+    match OneOrMany::deserialize(deserializer)? {
+        OneOrMany::One(ip) => Ok(vec![ip]),
+        OneOrMany::Many(ips) => Ok(ips),
+    }
+}
+
+fn default_idle_timeout_ms() -> u64 {
+    DEFAULT_IDLE_TIMEOUT_MS
+}
+
+fn default_keep_alive_ms() -> u64 {
+    DEFAULT_KEEP_ALIVE_MS
+}
+
+fn default_max_ack_delay_ms() -> u64 {
+    DEFAULT_MAX_ACK_DELAY_MS
+}
+
+fn default_max_flows() -> usize {
+    DEFAULT_MAX_FLOWS
+}
+
+fn default_allow_all() -> Vec<CanFilter> {
+    vec![CanFilter::Any]
+}
+
+fn deserialize_private_key<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<PrivateKey, D::Error> {
+    let s = String::deserialize(deserializer)?;
+    PrivateKey::from_base64(&s).map_err(de::Error::custom)
+}
+
+fn deserialize_public_key<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<PublicKey, D::Error> {
+    let s = String::deserialize(deserializer)?;
+    PublicKey::from_base64(&s).map_err(de::Error::custom)
+}
+
+fn deserialize_filter_one_or_many<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<CanFilter>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(CanFilter),
+        Many(Vec<CanFilter>),
+    }
+    match OneOrMany::deserialize(deserializer)? {
+        OneOrMany::One(f) => Ok(vec![f]),
+        OneOrMany::Many(v) => Ok(v),
+    }
+}
+
+/// `[interface]` section configuration.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InterfaceConfig {
     pub mode: Mode,
     pub interface: String,
+    #[serde(default)]
     pub create_interface: bool,
     pub tx_queue_len: Option<u32>,
-    pub listen_addr: IpAddr,
+    #[serde(
+        default = "default_listen_addrs",
+        alias = "listen_addr",
+        deserialize_with = "deserialize_ip_one_or_many"
+    )]
+    pub listen_addrs: Vec<IpAddr>,
     pub listen_port: Option<u16>,
+    #[serde(deserialize_with = "deserialize_private_key")]
     pub private_key: PrivateKey,
+    #[serde(default = "default_idle_timeout_ms")]
     pub idle_timeout_ms: u64,
+    #[serde(default = "default_keep_alive_ms")]
     pub keep_alive_ms: u64,
+    #[serde(default = "default_max_ack_delay_ms")]
     pub max_ack_delay_ms: u64,
+    #[serde(default)]
     pub congestion_control: CongestionControl,
     pub dscp: Option<Dscp>,
     pub socket_priority: Option<u32>,
+    #[serde(default = "default_max_flows")]
     pub max_flows: usize,
 }
 
 impl InterfaceConfig {
-    /// Server bind address (`ListenAddr:ListenPort`), if `ListenPort` is configured.
-    pub fn bind_addr(&self) -> Option<SocketAddr> {
-        self.listen_port
-            .map(|port| SocketAddr::new(self.listen_addr, port))
+    /// Server bind addresses (`listen_addrs` paired with `listen_port`).
+    pub fn bind_addrs(&self) -> Vec<SocketAddr> {
+        let Some(port) = self.listen_port else {
+            return Vec::new();
+        };
+        self.listen_addrs
+            .iter()
+            .map(|&ip| SocketAddr::new(ip, port))
+            .collect()
     }
 }
 
-/// `[Peer]` section configuration.
-#[derive(Clone, Debug)]
+/// `[[peer]]` section configuration.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PeerConfig {
     pub name: Option<String>,
+    #[serde(deserialize_with = "deserialize_public_key")]
     pub public_key: PublicKey,
-    pub endpoint: Option<SocketAddr>,
+    pub endpoint: Option<EndpointAddr>,
+    #[serde(
+        default = "default_allow_all",
+        deserialize_with = "deserialize_filter_one_or_many"
+    )]
     pub allow_tx: Vec<CanFilter>,
+    #[serde(
+        default = "default_allow_all",
+        deserialize_with = "deserialize_filter_one_or_many"
+    )]
     pub allow_rx: Vec<CanFilter>,
 }
 
@@ -252,12 +455,17 @@ impl PeerConfig {
     }
 }
 
-/// `[Rule]` section configuration.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `[[rule]]` section configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RuleConfig {
+    #[serde(rename = "match", deserialize_with = "deserialize_filter_one_or_many")]
     pub match_filters: Vec<CanFilter>,
+    #[serde(default)]
     pub send_mode: SendMode,
+    #[serde(default)]
     pub recv_policy: RecvPolicy,
+    #[serde(default)]
     pub priority: i32,
     pub group_mask: Option<u32>,
     pub max_age_ms: Option<u64>,
@@ -269,7 +477,7 @@ impl RuleConfig {
     }
 }
 
-/// Result of matching a frame against configured `[Rule]` sections.
+/// Result of matching a frame against configured `[[rule]]` sections.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct MatchedRule<'a> {
     /// Index of the matched rule, or `None` when the built-in default applies.
@@ -283,10 +491,13 @@ pub struct MatchedRule<'a> {
 }
 
 /// Complete validated CANwire configuration.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub interface: InterfaceConfig,
+    #[serde(default, rename = "peer")]
     pub peers: Vec<PeerConfig>,
+    #[serde(default, rename = "rule")]
     pub rules: Vec<RuleConfig>,
 }
 
@@ -300,42 +511,15 @@ pub enum ConfigError {
         source: std::io::Error,
     },
 
-    #[error("line {line}: syntax error: {message}")]
-    Syntax { line: u32, message: String },
-
-    #[error("line {line}: unknown section '[{section}]'")]
-    UnknownSection { line: u32, section: String },
-
-    #[error("line {line}: unknown key '{key}' in [{section}]")]
-    UnknownKey {
-        line: u32,
-        section: String,
-        key: String,
-    },
-
-    #[error("line {line}: duplicate key '{key}' in [{section}]")]
-    DuplicateKey {
-        line: u32,
-        section: String,
-        key: String,
-    },
-
-    #[error("line {line}: invalid value for '{key}': {message}")]
-    InvalidValue {
-        line: u32,
-        key: String,
-        message: String,
-    },
-
-    #[error("invalid key material: {0}")]
-    Crypto(#[from] CryptoError),
+    #[error("invalid TOML configuration: {0}")]
+    Toml(#[from] toml::de::Error),
 
     #[error("configuration validation error: {0}")]
     Validation(String),
 }
 
 impl Config {
-    /// Load and validate a configuration file from disk.
+    /// Load and validate a TOML configuration file from disk.
     pub fn from_file(path: &Path) -> Result<Self, ConfigError> {
         let content = fs::read_to_string(path).map_err(|source| ConfigError::Io {
             path: path.display().to_string(),
@@ -344,101 +528,14 @@ impl Config {
         Self::parse_str(&content)
     }
 
-    /// Parse and validate a WireGuard-style INI configuration from a string.
+    /// Parse and validate a TOML configuration from a string.
     pub fn parse_str(input: &str) -> Result<Self, ConfigError> {
-        let mut parser = Parser::new(input).comment_char(b'#').auto_trim(true);
-
-        enum Section {
-            None,
-            Interface(InterfaceBuilder),
-            Peer(PeerBuilder),
-            Rule(RuleBuilder),
-        }
-
-        let mut current = Section::None;
-        let mut interface: Option<InterfaceConfig> = None;
-        let mut peers = Vec::new();
-        let mut rules = Vec::new();
-
-        while let Some(item) = parser.next() {
-            let line = parser.line();
-            match item {
-                Item::Blank | Item::Comment(_) => {}
-                Item::Error(raw) => {
-                    return Err(ConfigError::Syntax {
-                        line,
-                        message: format!("malformed line '{raw}'"),
-                    });
-                }
-                Item::SectionEnd => match std::mem::replace(&mut current, Section::None) {
-                    Section::None => {}
-                    Section::Interface(b) => {
-                        if interface.is_some() {
-                            return Err(ConfigError::Validation(
-                                "multiple [Interface] sections are not allowed".into(),
-                            ));
-                        }
-                        interface = Some(b.build()?);
-                    }
-                    Section::Peer(b) => peers.push(b.build()?),
-                    Section::Rule(b) => rules.push(b.build()?),
-                },
-                Item::Section(name) => {
-                    current = match name {
-                        "Interface" => Section::Interface(InterfaceBuilder::default()),
-                        "Peer" => Section::Peer(PeerBuilder::default()),
-                        "Rule" => Section::Rule(RuleBuilder::default()),
-                        _ => {
-                            return Err(ConfigError::UnknownSection {
-                                line,
-                                section: name.to_string(),
-                            });
-                        }
-                    };
-                }
-                Item::Property(key, None) => {
-                    // Handle whitespace-only or indented comment lines gracefully.
-                    if key.is_empty() || key.starts_with('#') || key.starts_with(';') {
-                        continue;
-                    }
-                    return Err(ConfigError::Syntax {
-                        line,
-                        message: format!("expected 'Key = Value', got '{key}'"),
-                    });
-                }
-                Item::Property(key, Some(value)) => {
-                    if key.starts_with('#') || key.starts_with(';') {
-                        continue;
-                    }
-                    match &mut current {
-                        Section::None => {
-                            return Err(ConfigError::Syntax {
-                                line,
-                                message: format!("property '{key}' appears outside any section"),
-                            });
-                        }
-                        Section::Interface(b) => b.set(line, key, value)?,
-                        Section::Peer(b) => b.set(line, key, value)?,
-                        Section::Rule(b) => b.set(line, key, value)?,
-                    }
-                }
-            }
-        }
-
-        let interface = interface.ok_or_else(|| {
-            ConfigError::Validation("missing required [Interface] section".into())
-        })?;
-
-        let cfg = Self {
-            interface,
-            peers,
-            rules,
-        };
+        let cfg: Self = toml::from_str(input)?;
         cfg.validate()?;
         Ok(cfg)
     }
 
-    /// Evaluate `[Rule]` sections top-to-bottom (first match wins) with built-in fallback.
+    /// Evaluate `[[rule]]` sections top-to-bottom (first match wins) with built-in fallback.
     pub fn match_rule(&self, is_ext: bool, can_id: u32) -> MatchedRule<'_> {
         for (idx, rule) in self.rules.iter().enumerate() {
             if rule.matches(is_ext, can_id) {
@@ -484,32 +581,32 @@ impl Config {
             && qlen == 0
         {
             return Err(ConfigError::Validation(
-                "TxQueueLen must be greater than 0".into(),
+                "tx_queue_len must be greater than 0".into(),
             ));
         }
 
         if iface.idle_timeout_ms == 0 {
             return Err(ConfigError::Validation(
-                "IdleTimeoutMs must be greater than 0".into(),
+                "idle_timeout_ms must be greater than 0".into(),
             ));
         }
 
         if iface.keep_alive_ms >= iface.idle_timeout_ms {
             return Err(ConfigError::Validation(format!(
-                "KeepAliveMs ({}) must be smaller than IdleTimeoutMs ({})",
+                "keep_alive_ms ({}) must be smaller than idle_timeout_ms ({})",
                 iface.keep_alive_ms, iface.idle_timeout_ms
             )));
         }
 
         if iface.max_ack_delay_ms > 1_000 {
             return Err(ConfigError::Validation(
-                "MaxAckDelayMs must be <= 1000".into(),
+                "max_ack_delay_ms must be <= 1000".into(),
             ));
         }
 
         if iface.max_flows == 0 {
             return Err(ConfigError::Validation(
-                "MaxFlows must be greater than 0".into(),
+                "max_flows must be greater than 0".into(),
             ));
         }
 
@@ -517,9 +614,40 @@ impl Config {
         for peer in &self.peers {
             if !seen_keys.insert(peer.public_key) {
                 return Err(ConfigError::Validation(format!(
-                    "duplicate [Peer] PublicKey {}",
+                    "duplicate [[peer]] public_key {}",
                     peer.public_key
                 )));
+            }
+        }
+
+        for (idx, rule) in self.rules.iter().enumerate() {
+            if rule.match_filters.is_empty() {
+                return Err(ConfigError::Validation(format!(
+                    "[[rule]] #{idx}: match must not be empty"
+                )));
+            }
+            if let Some(age) = rule.max_age_ms
+                && age == 0
+            {
+                return Err(ConfigError::Validation(format!(
+                    "[[rule]] #{idx}: max_age_ms must be greater than 0"
+                )));
+            }
+            if let Some(mask) = rule.group_mask {
+                if mask > EXT_ID_MAX {
+                    return Err(ConfigError::Validation(format!(
+                        "[[rule]] #{idx}: group_mask 0x{mask:x} exceeds 0x{EXT_ID_MAX:x}"
+                    )));
+                }
+                let all_std = rule
+                    .match_filters
+                    .iter()
+                    .all(|f| matches!(f, CanFilter::Std { .. }));
+                if all_std && mask > STD_ID_MAX {
+                    return Err(ConfigError::Validation(format!(
+                        "[[rule]] #{idx}: group_mask 0x{mask:x} exceeds 11-bit standard CAN ID range 0x{STD_ID_MAX:x}"
+                    )));
+                }
             }
         }
 
@@ -527,23 +655,36 @@ impl Config {
             Mode::Server => {
                 if iface.listen_port.is_none() {
                     return Err(ConfigError::Validation(
-                        "server mode requires ListenPort in [Interface]".into(),
+                        "server mode requires listen_port in [interface]".into(),
                     ));
+                }
+                if iface.listen_addrs.is_empty() {
+                    return Err(ConfigError::Validation(
+                        "listen_addrs must not be empty in server mode".into(),
+                    ));
+                }
+                let mut seen_addrs = HashSet::new();
+                for &addr in &iface.listen_addrs {
+                    if !seen_addrs.insert(addr) {
+                        return Err(ConfigError::Validation(format!(
+                            "duplicate listen address '{addr}' in [interface]"
+                        )));
+                    }
                 }
                 if iface.create_interface {
                     return Err(ConfigError::Validation(
-                        "CreateInterface = true is only valid in client mode".into(),
+                        "create_interface = true is only valid in client mode".into(),
                     ));
                 }
                 if self.peers.is_empty() {
                     return Err(ConfigError::Validation(
-                        "server mode requires at least one [Peer] section".into(),
+                        "server mode requires at least one [[peer]] section".into(),
                     ));
                 }
                 for peer in &self.peers {
                     if peer.endpoint.is_some() {
                         return Err(ConfigError::Validation(
-                            "Endpoint in [Peer] is only valid in client mode".into(),
+                            "endpoint in [[peer]] is only valid in client mode".into(),
                         ));
                     }
                 }
@@ -551,18 +692,18 @@ impl Config {
             Mode::Client => {
                 if iface.listen_port.is_some() {
                     return Err(ConfigError::Validation(
-                        "ListenPort in [Interface] is only valid in server mode".into(),
+                        "listen_port in [interface] is only valid in server mode".into(),
                     ));
                 }
                 if self.peers.len() != 1 {
                     return Err(ConfigError::Validation(format!(
-                        "client mode requires exactly one [Peer] section, found {}",
+                        "client mode requires exactly one [[peer]] section, found {}",
                         self.peers.len()
                     )));
                 }
                 if self.peers[0].endpoint.is_none() {
                     return Err(ConfigError::Validation(
-                        "client mode requires Endpoint in [Peer]".into(),
+                        "client mode requires endpoint in [[peer]]".into(),
                     ));
                 }
             }
@@ -585,7 +726,7 @@ pub fn check_file_permissions(path: &Path) -> Result<Option<String>, ConfigError
         let mode = meta.permissions().mode() & 0o777;
         if (mode & 0o077) != 0 {
             return Ok(Some(format!(
-                "config file '{}' has permissive mode {:04o}; recommend chmod 600 to protect PrivateKey",
+                "config file '{}' has permissive mode {:04o}; recommend chmod 600 to protect private_key",
                 path.display(),
                 mode
             )));
@@ -595,345 +736,6 @@ pub fn check_file_permissions(path: &Path) -> Result<Option<String>, ConfigError
     Ok(None)
 }
 
-#[derive(Default)]
-struct InterfaceBuilder {
-    mode: Option<Mode>,
-    interface: Option<String>,
-    create_interface: Option<bool>,
-    tx_queue_len: Option<u32>,
-    listen_addr: Option<IpAddr>,
-    listen_port: Option<u16>,
-    private_key: Option<PrivateKey>,
-    idle_timeout_ms: Option<u64>,
-    keep_alive_ms: Option<u64>,
-    max_ack_delay_ms: Option<u64>,
-    congestion_control: Option<CongestionControl>,
-    dscp: Option<Dscp>,
-    socket_priority: Option<u32>,
-    max_flows: Option<usize>,
-}
-
-impl InterfaceBuilder {
-    fn set(&mut self, line: u32, key: &str, value: &str) -> Result<(), ConfigError> {
-        match key {
-            "Mode" => set_once(&mut self.mode, line, "Interface", key, parse_mode(value)?)?,
-            "Interface" => set_once(
-                &mut self.interface,
-                line,
-                "Interface",
-                key,
-                value.to_string(),
-            )?,
-            "CreateInterface" => set_once(
-                &mut self.create_interface,
-                line,
-                "Interface",
-                key,
-                parse_bool(line, key, value)?,
-            )?,
-            "TxQueueLen" => set_once(
-                &mut self.tx_queue_len,
-                line,
-                "Interface",
-                key,
-                parse_int(line, key, value)?,
-            )?,
-            "ListenAddr" => {
-                let addr = value
-                    .parse::<IpAddr>()
-                    .map_err(|e| ConfigError::InvalidValue {
-                        line,
-                        key: key.into(),
-                        message: e.to_string(),
-                    })?;
-                set_once(&mut self.listen_addr, line, "Interface", key, addr)?;
-            }
-            "ListenPort" => set_once(
-                &mut self.listen_port,
-                line,
-                "Interface",
-                key,
-                parse_int(line, key, value)?,
-            )?,
-            "PrivateKey" => {
-                let sk = PrivateKey::from_base64(value)?;
-                set_once(&mut self.private_key, line, "Interface", key, sk)?;
-            }
-            "IdleTimeoutMs" => set_once(
-                &mut self.idle_timeout_ms,
-                line,
-                "Interface",
-                key,
-                parse_int(line, key, value)?,
-            )?,
-            "KeepAliveMs" => set_once(
-                &mut self.keep_alive_ms,
-                line,
-                "Interface",
-                key,
-                parse_int(line, key, value)?,
-            )?,
-            "MaxAckDelayMs" => set_once(
-                &mut self.max_ack_delay_ms,
-                line,
-                "Interface",
-                key,
-                parse_int(line, key, value)?,
-            )?,
-            "CongestionControl" => set_once(
-                &mut self.congestion_control,
-                line,
-                "Interface",
-                key,
-                parse_cc(line, key, value)?,
-            )?,
-            "Dscp" => {
-                let dscp = Dscp::parse(value).ok_or_else(|| ConfigError::InvalidValue {
-                    line,
-                    key: key.into(),
-                    message: format!("unrecognized DSCP value '{value}'"),
-                })?;
-                set_once(&mut self.dscp, line, "Interface", key, dscp)?;
-            }
-            "SocketPriority" => set_once(
-                &mut self.socket_priority,
-                line,
-                "Interface",
-                key,
-                parse_int(line, key, value)?,
-            )?,
-            "MaxFlows" => set_once(
-                &mut self.max_flows,
-                line,
-                "Interface",
-                key,
-                parse_int(line, key, value)?,
-            )?,
-            _ => {
-                return Err(ConfigError::UnknownKey {
-                    line,
-                    section: "Interface".into(),
-                    key: key.into(),
-                });
-            }
-        }
-        Ok(())
-    }
-
-    fn build(self) -> Result<InterfaceConfig, ConfigError> {
-        Ok(InterfaceConfig {
-            mode: self
-                .mode
-                .ok_or_else(|| ConfigError::Validation("[Interface] missing Mode".into()))?,
-            interface: self
-                .interface
-                .ok_or_else(|| ConfigError::Validation("[Interface] missing Interface".into()))?,
-            create_interface: self.create_interface.unwrap_or(false),
-            tx_queue_len: self.tx_queue_len,
-            listen_addr: self
-                .listen_addr
-                .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
-            listen_port: self.listen_port,
-            private_key: self
-                .private_key
-                .ok_or_else(|| ConfigError::Validation("[Interface] missing PrivateKey".into()))?,
-            idle_timeout_ms: self.idle_timeout_ms.unwrap_or(DEFAULT_IDLE_TIMEOUT_MS),
-            keep_alive_ms: self.keep_alive_ms.unwrap_or(DEFAULT_KEEP_ALIVE_MS),
-            max_ack_delay_ms: self.max_ack_delay_ms.unwrap_or(DEFAULT_MAX_ACK_DELAY_MS),
-            congestion_control: self.congestion_control.unwrap_or_default(),
-            dscp: self.dscp,
-            socket_priority: self.socket_priority,
-            max_flows: self.max_flows.unwrap_or(DEFAULT_MAX_FLOWS),
-        })
-    }
-}
-
-#[derive(Default)]
-struct PeerBuilder {
-    name: Option<String>,
-    public_key: Option<PublicKey>,
-    endpoint: Option<SocketAddr>,
-    allow_tx: Option<Vec<CanFilter>>,
-    allow_rx: Option<Vec<CanFilter>>,
-}
-
-impl PeerBuilder {
-    fn set(&mut self, line: u32, key: &str, value: &str) -> Result<(), ConfigError> {
-        match key {
-            "Name" => set_once(&mut self.name, line, "Peer", key, value.to_string())?,
-            "PublicKey" => {
-                let pk = PublicKey::from_base64(value)?;
-                set_once(&mut self.public_key, line, "Peer", key, pk)?;
-            }
-            "Endpoint" => {
-                let addr = value
-                    .parse::<SocketAddr>()
-                    .map_err(|e| ConfigError::InvalidValue {
-                        line,
-                        key: key.into(),
-                        message: e.to_string(),
-                    })?;
-                set_once(&mut self.endpoint, line, "Peer", key, addr)?;
-            }
-            "AllowTx" => set_once(
-                &mut self.allow_tx,
-                line,
-                "Peer",
-                key,
-                parse_filter_list(line, key, value, true)?,
-            )?,
-            "AllowRx" => set_once(
-                &mut self.allow_rx,
-                line,
-                "Peer",
-                key,
-                parse_filter_list(line, key, value, true)?,
-            )?,
-            _ => {
-                return Err(ConfigError::UnknownKey {
-                    line,
-                    section: "Peer".into(),
-                    key: key.into(),
-                });
-            }
-        }
-        Ok(())
-    }
-
-    fn build(self) -> Result<PeerConfig, ConfigError> {
-        Ok(PeerConfig {
-            name: self.name,
-            public_key: self
-                .public_key
-                .ok_or_else(|| ConfigError::Validation("[Peer] missing PublicKey".into()))?,
-            endpoint: self.endpoint,
-            allow_tx: self.allow_tx.unwrap_or_else(|| vec![CanFilter::Any]),
-            allow_rx: self.allow_rx.unwrap_or_else(|| vec![CanFilter::Any]),
-        })
-    }
-}
-
-#[derive(Default)]
-struct RuleBuilder {
-    match_filters: Option<Vec<CanFilter>>,
-    send_mode: Option<SendMode>,
-    recv_policy: Option<RecvPolicy>,
-    priority: Option<i32>,
-    group_mask: Option<u32>,
-    max_age_ms: Option<u64>,
-}
-
-impl RuleBuilder {
-    fn set(&mut self, line: u32, key: &str, value: &str) -> Result<(), ConfigError> {
-        match key {
-            "Match" => set_once(
-                &mut self.match_filters,
-                line,
-                "Rule",
-                key,
-                parse_filter_list(line, key, value, false)?,
-            )?,
-            "SendMode" => set_once(
-                &mut self.send_mode,
-                line,
-                "Rule",
-                key,
-                parse_send_mode(line, key, value)?,
-            )?,
-            "RecvPolicy" => set_once(
-                &mut self.recv_policy,
-                line,
-                "Rule",
-                key,
-                parse_recv_policy(line, key, value)?,
-            )?,
-            "Priority" => set_once(
-                &mut self.priority,
-                line,
-                "Rule",
-                key,
-                parse_int(line, key, value)?,
-            )?,
-            "GroupMask" => {
-                let mask = parse_u32_auto(value).ok_or_else(|| ConfigError::InvalidValue {
-                    line,
-                    key: key.into(),
-                    message: format!("invalid GroupMask '{value}'"),
-                })?;
-                if mask > EXT_ID_MAX {
-                    return Err(ConfigError::InvalidValue {
-                        line,
-                        key: key.into(),
-                        message: format!("GroupMask 0x{mask:x} exceeds 0x{EXT_ID_MAX:x}"),
-                    });
-                }
-                set_once(&mut self.group_mask, line, "Rule", key, mask)?;
-            }
-            "MaxAgeMs" => {
-                let age: u64 = parse_int(line, key, value)?;
-                if age == 0 {
-                    return Err(ConfigError::InvalidValue {
-                        line,
-                        key: key.into(),
-                        message: "MaxAgeMs must be greater than 0".into(),
-                    });
-                }
-                set_once(&mut self.max_age_ms, line, "Rule", key, age)?;
-            }
-            _ => {
-                return Err(ConfigError::UnknownKey {
-                    line,
-                    section: "Rule".into(),
-                    key: key.into(),
-                });
-            }
-        }
-        Ok(())
-    }
-
-    fn build(self) -> Result<RuleConfig, ConfigError> {
-        let match_filters = self
-            .match_filters
-            .ok_or_else(|| ConfigError::Validation("[Rule] missing Match".into()))?;
-        if let Some(mask) = self.group_mask {
-            let all_std = match_filters
-                .iter()
-                .all(|f| matches!(f, CanFilter::Std { .. }));
-            if all_std && mask > STD_ID_MAX {
-                return Err(ConfigError::Validation(format!(
-                    "[Rule] GroupMask 0x{mask:x} exceeds 11-bit standard CAN ID range 0x{STD_ID_MAX:x}"
-                )));
-            }
-        }
-        Ok(RuleConfig {
-            match_filters,
-            send_mode: self.send_mode.unwrap_or_default(),
-            recv_policy: self.recv_policy.unwrap_or_default(),
-            priority: self.priority.unwrap_or(0),
-            group_mask: self.group_mask,
-            max_age_ms: self.max_age_ms,
-        })
-    }
-}
-
-fn set_once<T>(
-    slot: &mut Option<T>,
-    line: u32,
-    section: &str,
-    key: &str,
-    val: T,
-) -> Result<(), ConfigError> {
-    if slot.is_some() {
-        return Err(ConfigError::DuplicateKey {
-            line,
-            section: section.into(),
-            key: key.into(),
-        });
-    }
-    *slot = Some(val);
-    Ok(())
-}
-
 fn parse_u32_auto(s: &str) -> Option<u32> {
     let s = s.trim();
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
@@ -941,112 +743,6 @@ fn parse_u32_auto(s: &str) -> Option<u32> {
     } else {
         s.parse::<u32>().ok()
     }
-}
-
-fn parse_int<T: std::str::FromStr>(line: u32, key: &str, value: &str) -> Result<T, ConfigError>
-where
-    T::Err: fmt::Display,
-{
-    value
-        .trim()
-        .parse::<T>()
-        .map_err(|e| ConfigError::InvalidValue {
-            line,
-            key: key.into(),
-            message: e.to_string(),
-        })
-}
-
-fn parse_bool(line: u32, key: &str, value: &str) -> Result<bool, ConfigError> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "true" | "yes" | "1" => Ok(true),
-        "false" | "no" | "0" => Ok(false),
-        _ => Err(ConfigError::InvalidValue {
-            line,
-            key: key.into(),
-            message: format!("expected true/false, got '{value}'"),
-        }),
-    }
-}
-
-fn parse_mode(value: &str) -> Result<Mode, ConfigError> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "server" => Ok(Mode::Server),
-        "client" => Ok(Mode::Client),
-        _ => Err(ConfigError::Validation(format!(
-            "invalid Mode '{value}': expected 'server' or 'client'"
-        ))),
-    }
-}
-
-fn parse_send_mode(line: u32, key: &str, value: &str) -> Result<SendMode, ConfigError> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "reliable" => Ok(SendMode::Reliable),
-        "unreliable" => Ok(SendMode::Unreliable),
-        _ => Err(ConfigError::InvalidValue {
-            line,
-            key: key.into(),
-            message: format!("expected 'reliable' or 'unreliable', got '{value}'"),
-        }),
-    }
-}
-
-fn parse_recv_policy(line: u32, key: &str, value: &str) -> Result<RecvPolicy, ConfigError> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "pass" => Ok(RecvPolicy::Pass),
-        "drop-old" => Ok(RecvPolicy::DropOld),
-        _ => Err(ConfigError::InvalidValue {
-            line,
-            key: key.into(),
-            message: format!("expected 'pass' or 'drop-old', got '{value}'"),
-        }),
-    }
-}
-
-fn parse_cc(line: u32, key: &str, value: &str) -> Result<CongestionControl, ConfigError> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "bbr" => Ok(CongestionControl::Bbr),
-        "newreno" | "new-reno" => Ok(CongestionControl::NewReno),
-        "cubic" => Ok(CongestionControl::Cubic),
-        _ => Err(ConfigError::InvalidValue {
-            line,
-            key: key.into(),
-            message: format!("expected 'bbr', 'newreno', or 'cubic', got '{value}'"),
-        }),
-    }
-}
-
-fn parse_filter_list(
-    line: u32,
-    key: &str,
-    value: &str,
-    allow_none: bool,
-) -> Result<Vec<CanFilter>, ConfigError> {
-    let trimmed = value.trim();
-    if allow_none && (trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none")) {
-        return Ok(Vec::new());
-    }
-    let mut filters = Vec::new();
-    for item in trimmed.split(',') {
-        let item = item.trim();
-        if item.is_empty() {
-            continue;
-        }
-        let filter = CanFilter::parse(item).map_err(|message| ConfigError::InvalidValue {
-            line,
-            key: key.into(),
-            message,
-        })?;
-        filters.push(filter);
-    }
-    if filters.is_empty() {
-        return Err(ConfigError::InvalidValue {
-            line,
-            key: key.into(),
-            message: "filter list must not be empty".into(),
-        });
-    }
-    Ok(filters)
 }
 
 #[cfg(test)]
@@ -1096,56 +792,63 @@ mod tests {
         let peer1_pk = PrivateKey::generate().unwrap().public_key();
         let peer2_pk = PrivateKey::generate().unwrap().public_key();
 
-        let ini = format!(
-            "\
+        let doc = format!(
+            r#"
 # Server configuration
-[Interface]
-Mode = server
-Interface = can0
-TxQueueLen = 128
-ListenPort = 51821
-PrivateKey = {}
-IdleTimeoutMs = 5000
-KeepAliveMs = 1000
-MaxAckDelayMs = 2
-CongestionControl = bbr
-Dscp = EF
+[interface]
+mode = "server"
+interface = "can0"
+tx_queue_len = 128
+listen_port = 51821
+private_key = "{}"
+idle_timeout_ms = 5000
+keep_alive_ms = 1000
+max_ack_delay_ms = 2
+congestion_control = "bbr"
+dscp = "EF" # Expedited Forwarding
 
-[Peer]
-Name = controller
-PublicKey = {}
-AllowTx = std:*, ext:0x1FFC0000/0x1FFC0000
-AllowRx = *
+[[peer]]
+name = "controller"
+public_key = "{}"
+allow_tx = ["std:*", "ext:0x1FFC0000/0x1FFC0000"]
+allow_rx = ["*"]
 
-[Peer]
-Name = monitor
-PublicKey = {}
-AllowTx = none
-AllowRx = std:*
+[[peer]]
+name = "monitor"
+public_key = "{}"
+allow_tx = []
+allow_rx = "std:*"
 
-[Rule]
-Match = std:*
-SendMode = reliable
-RecvPolicy = pass
-Priority = 100
+[[rule]]
+match = "std:*"
+send_mode = "reliable"
+recv_policy = "pass"
+priority = 100
 
-[Rule]
-Match = ext:0x1FFCC000/0x1FFFC000
-SendMode = unreliable
-RecvPolicy = drop-old
-GroupMask = 0x1FFFFFFE
-MaxAgeMs = 20
-Priority = 10
-",
+[[rule]]
+match = ["ext:0x1FFCC000/0x1FFFC000"]
+send_mode = "unreliable"
+recv_policy = "drop-old"
+group_mask = 0x1FFF_FFFE
+max_age_ms = 20
+priority = 10
+"#,
             server_sk.to_base64().as_str(),
             peer1_pk.to_base64(),
             peer2_pk.to_base64(),
         );
 
-        let cfg = Config::parse_str(&ini).unwrap();
+        let cfg = Config::parse_str(&doc).unwrap();
         assert_eq!(cfg.interface.mode, Mode::Server);
         assert_eq!(cfg.interface.interface, "can0");
         assert_eq!(cfg.interface.tx_queue_len, Some(128));
+        assert_eq!(
+            cfg.interface.listen_addrs,
+            vec![
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            ]
+        );
         assert_eq!(cfg.interface.listen_port, Some(51821));
         assert_eq!(cfg.interface.dscp.unwrap().to_tos_byte(), 46 << 2);
         assert_eq!(cfg.peers.len(), 2);
@@ -1180,35 +883,52 @@ Priority = 10
     }
 
     #[test]
-    fn parse_valid_client_config() {
+    fn parse_valid_client_config_with_numeric_dscp() {
         let client_sk = PrivateKey::generate().unwrap();
         let server_pk = PrivateKey::generate().unwrap().public_key();
 
-        let ini = format!(
-            "\
-[Interface]
-Mode = client
-Interface = vcan0
-CreateInterface = true
-TxQueueLen = 128
-PrivateKey = {}
+        let doc = format!(
+            r#"
+[interface]
+mode = "client"
+interface = "vcan0"
+create_interface = true
+tx_queue_len = 128
+private_key = "{}"
+dscp = 46
 
-[Peer]
-PublicKey = {}
-Endpoint = 127.0.0.1:51821
-",
+[[peer]]
+public_key = "{}"
+endpoint = "127.0.0.1:51821"
+"#,
             client_sk.to_base64().as_str(),
             server_pk.to_base64(),
         );
 
-        let cfg = Config::parse_str(&ini).unwrap();
+        let cfg = Config::parse_str(&doc).unwrap();
         assert_eq!(cfg.interface.mode, Mode::Client);
         assert!(cfg.interface.create_interface);
+        assert_eq!(cfg.interface.dscp.unwrap().raw(), 46);
         assert_eq!(cfg.peers.len(), 1);
         assert_eq!(
             cfg.peers[0].endpoint,
-            Some("127.0.0.1:51821".parse().unwrap())
+            Some(EndpointAddr::Socket("127.0.0.1:51821".parse().unwrap()))
         );
+
+        // IPv6 literal and hostname endpoints
+        assert_eq!(
+            EndpointAddr::parse("[::1]:51821").unwrap(),
+            EndpointAddr::Socket("[::1]:51821".parse().unwrap())
+        );
+        assert_eq!(
+            EndpointAddr::parse("can-host.local:51821").unwrap(),
+            EndpointAddr::Host {
+                host: "can-host.local".into(),
+                port: 51821,
+            }
+        );
+        assert!(EndpointAddr::parse("[::1]:0").is_err());
+        assert!(EndpointAddr::parse("no-port").is_err());
     }
 
     #[test]
@@ -1216,20 +936,40 @@ Endpoint = 127.0.0.1:51821
         let sk = PrivateKey::generate().unwrap();
         let pk = PrivateKey::generate().unwrap().public_key();
 
-        // Unknown key typo
+        // Unknown key typo rejected by deny_unknown_fields
         let bad_key = format!(
-            "[Interface]\nMode = client\nInterface = vcan0\nPrivateKey = {}\nUnknownOpt = 1\n[Peer]\nPublicKey = {}\nEndpoint = 127.0.0.1:51821\n",
+            r#"
+[interface]
+mode = "client"
+interface = "vcan0"
+private_key = "{}"
+unknown_opt = 1
+
+[[peer]]
+public_key = "{}"
+endpoint = "127.0.0.1:51821"
+"#,
             sk.to_base64().as_str(),
             pk.to_base64(),
         );
         assert!(matches!(
             Config::parse_str(&bad_key),
-            Err(ConfigError::UnknownKey { .. })
+            Err(ConfigError::Toml(_))
         ));
 
-        // Server cannot use CreateInterface = true
+        // Server cannot use create_interface = true
         let bad_server = format!(
-            "[Interface]\nMode = server\nInterface = can0\nCreateInterface = true\nListenPort = 51821\nPrivateKey = {}\n[Peer]\nPublicKey = {}\n",
+            r#"
+[interface]
+mode = "server"
+interface = "can0"
+create_interface = true
+listen_port = 51821
+private_key = "{}"
+
+[[peer]]
+public_key = "{}"
+"#,
             sk.to_base64().as_str(),
             pk.to_base64(),
         );
@@ -1238,10 +978,23 @@ Endpoint = 127.0.0.1:51821
             Err(ConfigError::Validation(_))
         ));
 
-        // Client with duplicate/multiple peers rejected
+        // Client with multiple peers rejected
         let pk2 = PrivateKey::generate().unwrap().public_key();
         let two_peers = format!(
-            "[Interface]\nMode = client\nInterface = vcan0\nPrivateKey = {}\n[Peer]\nPublicKey = {}\nEndpoint = 127.0.0.1:51821\n[Peer]\nPublicKey = {}\nEndpoint = 127.0.0.1:51822\n",
+            r#"
+[interface]
+mode = "client"
+interface = "vcan0"
+private_key = "{}"
+
+[[peer]]
+public_key = "{}"
+endpoint = "127.0.0.1:51821"
+
+[[peer]]
+public_key = "{}"
+endpoint = "127.0.0.1:51822"
+"#,
             sk.to_base64().as_str(),
             pk.to_base64(),
             pk2.to_base64(),
@@ -1251,9 +1004,20 @@ Endpoint = 127.0.0.1:51821
             Err(ConfigError::Validation(_))
         ));
 
-        // KeepAliveMs >= IdleTimeoutMs rejected
+        // keep_alive_ms >= idle_timeout_ms rejected
         let bad_timers = format!(
-            "[Interface]\nMode = client\nInterface = vcan0\nPrivateKey = {}\nIdleTimeoutMs = 1000\nKeepAliveMs = 1000\n[Peer]\nPublicKey = {}\nEndpoint = 127.0.0.1:51821\n",
+            r#"
+[interface]
+mode = "client"
+interface = "vcan0"
+private_key = "{}"
+idle_timeout_ms = 1000
+keep_alive_ms = 1000
+
+[[peer]]
+public_key = "{}"
+endpoint = "127.0.0.1:51821"
+"#,
             sk.to_base64().as_str(),
             pk.to_base64(),
         );

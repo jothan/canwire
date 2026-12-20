@@ -470,7 +470,9 @@ pub fn peer_public_key(conn: &quinn::Connection) -> Result<PublicKey, CryptoErro
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+
+    use socket2::{Domain, Protocol, Socket, Type};
 
     use super::*;
 
@@ -627,5 +629,103 @@ mod tests {
 
         client.wait_idle().await;
         server.wait_idle().await;
+    }
+
+    #[tokio::test]
+    async fn loopback_quic_v4_and_v6only_sockets_accept_simultaneously() {
+        let server_sk = PrivateKey::generate().unwrap();
+        let server_pk = server_sk.public_key();
+        let client4_sk = PrivateKey::generate().unwrap();
+        let client4_pk = client4_sk.public_key();
+        let client6_sk = PrivateKey::generate().unwrap();
+        let client6_pk = client6_sk.public_key();
+
+        let server_cfg = build_quinn_server_config(&server_sk, &[client4_pk, client6_pk]).unwrap();
+
+        // Bind IPv6 socket with IPV6_V6ONLY explicitly enabled, then bind IPv4 on the same port.
+        let sock6 = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        sock6.set_only_v6(true).unwrap();
+        assert!(sock6.only_v6().unwrap());
+        let bind_v6 = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0));
+        sock6.bind(&bind_v6.into()).unwrap();
+        let std_sock6: std::net::UdpSocket = sock6.into();
+        let port = std_sock6.local_addr().unwrap().port();
+
+        let sock4 = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        let bind_v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+        sock4.bind(&bind_v4.into()).unwrap();
+        let std_sock4: std::net::UdpSocket = sock4.into();
+
+        let runtime = quinn::default_runtime().expect("tokio runtime");
+        let server6 = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(server_cfg.clone()),
+            std_sock6,
+            runtime.clone(),
+        )
+        .unwrap();
+        let server4 = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(server_cfg),
+            std_sock4,
+            runtime.clone(),
+        )
+        .unwrap();
+
+        let server4_task = tokio::spawn(async move {
+            let incoming = server4.accept().await.expect("incoming v4 peer");
+            let conn = incoming.await.expect("server v4 handshake");
+            let pk = peer_public_key(&conn).expect("v4 peer identity");
+            (server4, conn, pk)
+        });
+        let server6_task = tokio::spawn(async move {
+            let incoming = server6.accept().await.expect("incoming v6 peer");
+            let conn = incoming.await.expect("server v6 handshake");
+            let pk = peer_public_key(&conn).expect("v6 peer identity");
+            (server6, conn, pk)
+        });
+
+        let mut c4 =
+            quinn::Endpoint::client(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+                .unwrap();
+        c4.set_default_client_config(build_quinn_client_config(&client4_sk, &server_pk).unwrap());
+
+        let c6_sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        c6_sock.set_only_v6(true).unwrap();
+        c6_sock.bind(&bind_v6.into()).unwrap();
+        let mut c6 = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            c6_sock.into(),
+            runtime,
+        )
+        .unwrap();
+        c6.set_default_client_config(build_quinn_client_config(&client6_sk, &server_pk).unwrap());
+
+        let addr4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+        let addr6 = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0));
+
+        let (conn4, conn6) = tokio::try_join!(
+            c4.connect(addr4, "canwire").unwrap(),
+            c6.connect(addr6, "canwire").unwrap(),
+        )
+        .expect("both IPv4 and IPv6 clients must connect simultaneously");
+
+        assert_eq!(peer_public_key(&conn4).unwrap(), server_pk);
+        assert_eq!(peer_public_key(&conn6).unwrap(), server_pk);
+
+        let (server4, sc4, pk4) = server4_task.await.unwrap();
+        let (server6, sc6, pk6) = server6_task.await.unwrap();
+        assert_eq!(pk4, client4_pk);
+        assert_eq!(pk6, client6_pk);
+
+        conn4.close(0u32.into(), b"done");
+        conn6.close(0u32.into(), b"done");
+        sc4.close(0u32.into(), b"done");
+        sc6.close(0u32.into(), b"done");
+        c4.wait_idle().await;
+        c6.wait_idle().await;
+        server4.wait_idle().await;
+        server6.wait_idle().await;
     }
 }

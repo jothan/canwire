@@ -35,12 +35,12 @@ enum Command {
     Pubkey,
     /// Validate a configuration file and check its permissions.
     Check {
-        /// Path to the WireGuard-style INI configuration file.
+        /// Path to the TOML configuration file.
         config: PathBuf,
     },
     /// Run the CANwire bridge in the foreground.
     Up {
-        /// Path to the WireGuard-style INI configuration file.
+        /// Path to the TOML configuration file.
         config: PathBuf,
     },
 }

@@ -23,14 +23,15 @@ clap = { version = "4.6.10", features = ["derive"] }
 ed25519-dalek = { version = "3.0.0", features = ["alloc", "rand_core", "pkcs8"] }
 futures-util = "0.3.34"
 getrandom = "0.4.4"
-ini_core = "0.2.0"
 quinn = { version = "0.11.12", default-features = false, features = ["log", "runtime-tokio", "rustls-ring", "bloom"] }
 rtnetlink = "0.24.0"
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std"] }
+serde = { version = "1.0.230", features = ["derive"] }
 socket2 = "0.6.7"
 socketcan = { version = "4.0.0", default-features = false, features = ["tokio"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util"] }
+toml = "1.2.3"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 zerocopy = { version = "0.8.66", features = ["derive"] }
