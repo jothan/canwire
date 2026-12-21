@@ -15,7 +15,7 @@ env:
 
 jobs:
   check:
-    name: Format, Clippy, Tests & SPDX
+    name: Check (Format, Clippy, Tests & SPDX)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -40,18 +40,18 @@ jobs:
       - name: Run tests
         run: cargo test --all-targets
 
-  build-musl:
-    name: Build (${{ matrix.arch }}, static musl + jemalloc)
+  build-cli:
+    name: Build canwire (${{ matrix.arch }}, static musl + jemalloc)
     strategy:
       fail-fast: false
       matrix:
         include:
-          - arch: linux-x86_64
+          - arch: linux-x86-64
             target: x86_64-unknown-linux-musl
             runner: ubuntu-latest
             rustflags: -C target-feature=+crt-static -C target-cpu=x86-64-v2
             jemalloc_lg_page: ""
-          - arch: linux-aarch64
+          - arch: linux-arm64
             target: aarch64-unknown-linux-musl
             runner: ubuntu-24.04-arm
             rustflags: -C target-feature=+crt-static
@@ -108,7 +108,7 @@ jobs:
   release:
     name: Publish GitHub Release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [check, build-musl, deny]
+    needs: [check, build-cli, deny]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -132,7 +132,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          (cd dist && sha256sum -c canwire-linux-x86_64.sha256 canwire-linux-aarch64.sha256)
+          (cd dist && sha256sum -c canwire-linux-x86-64.sha256 canwire-linux-arm64.sha256)
           extra_flags=()
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             extra_flags+=(--prerelease)
@@ -141,8 +141,8 @@ jobs:
             --verify-tag \
             --generate-notes \
             "${extra_flags[@]}" \
-            dist/canwire-linux-x86_64 \
-            dist/canwire-linux-x86_64.sha256 \
-            dist/canwire-linux-aarch64 \
-            dist/canwire-linux-aarch64.sha256 \
+            dist/canwire-linux-x86-64 \
+            dist/canwire-linux-x86-64.sha256 \
+            dist/canwire-linux-arm64 \
+            dist/canwire-linux-arm64.sha256 \
             contrib/canwire@.service
