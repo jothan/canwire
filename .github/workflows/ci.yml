@@ -125,16 +125,18 @@ jobs:
         uses: actions/download-artifact@v7
         with:
           pattern: canwire-linux-*
-          path: dist
-      - name: Verify artifacts and publish release
+          path: artifacts
+      - name: Prepare and publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          mkdir -p dist
           for arch in linux-x86-64 linux-arm64; do
-            artifact_dir="dist/canwire-${arch}"
+            artifact_dir="artifacts/canwire-${arch}"
             cp "$artifact_dir/canwire" "dist/canwire-${arch}"
           done
-          (cd dist && sha256sum canwire-linux-x86-64 canwire-linux-arm64 > SHA256SUMS)
+          cp contrib/canwire@.service dist/
+          (cd dist && sha256sum canwire-linux-x86-64 canwire-linux-arm64 canwire@.service > SHA256SUMS)
           extra_flags=()
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             extra_flags+=(--prerelease)
@@ -146,4 +148,4 @@ jobs:
             dist/canwire-linux-x86-64 \
             dist/canwire-linux-arm64 \
             dist/SHA256SUMS \
-            contrib/canwire@.service
+            dist/canwire@.service
