@@ -1,6 +1,6 @@
 [package]
 name = "canwire"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.89"
 authors = ["Jonathan Bastien-Filiatrault <joe@x2a.org>"]
