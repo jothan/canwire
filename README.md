@@ -18,13 +18,17 @@ CANwire is a secure Linux SocketCAN network extender over QUIC, designed around 
 
 #### Option A: Prebuilt static binary (no Rust required)
 
-Static Linux binaries (`canwire-linux-x86_64` and `canwire-linux-aarch64`) are published on [GitHub Releases](https://github.com/jothan/canwire/releases) and need no runtime libraries:
+Static Linux binaries (`canwire-linux-x86-64` and `canwire-linux-arm64`) are published on [GitHub Releases](https://github.com/jothan/canwire/releases) and need no runtime libraries:
 
 ```sh
-ARCH=$(uname -m)
-curl -fLO "https://github.com/jothan/canwire/releases/latest/download/canwire-linux-${ARCH}"
-curl -fLO "https://github.com/jothan/canwire/releases/latest/download/SHA256SUMS"
-sha256sum -c SHA256SUMS --ignore-missing
+ARCH=$(case "$(uname -m)" in
+  x86_64) echo x86-64 ;;
+  aarch64) echo arm64 ;;
+  *) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+esac) &&
+curl -fLO "https://github.com/jothan/canwire/releases/latest/download/canwire-linux-${ARCH}" &&
+curl -fLO "https://github.com/jothan/canwire/releases/latest/download/SHA256SUMS" &&
+sha256sum -c SHA256SUMS --ignore-missing &&
 sudo install -m 755 "canwire-linux-${ARCH}" /usr/local/bin/canwire
 ```
 
