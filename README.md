@@ -23,8 +23,8 @@ Static Linux binaries (`canwire-linux-x86_64` and `canwire-linux-aarch64`) are p
 ```sh
 ARCH=$(uname -m)
 curl -fLO "https://github.com/jothan/canwire/releases/latest/download/canwire-linux-${ARCH}"
-curl -fLO "https://github.com/jothan/canwire/releases/latest/download/canwire-linux-${ARCH}.sha256"
-sha256sum -c "canwire-linux-${ARCH}.sha256"
+curl -fLO "https://github.com/jothan/canwire/releases/latest/download/SHA256SUMS"
+sha256sum -c SHA256SUMS --ignore-missing
 sudo install -m 755 "canwire-linux-${ARCH}" /usr/local/bin/canwire
 ```
 

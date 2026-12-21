@@ -78,11 +78,10 @@ jobs:
           fi
           mkdir -p dist
           cargo auditable build --release --target "${{ matrix.target }}"
-          cp "target/${{ matrix.target }}/release/canwire" "dist/canwire-${{ matrix.arch }}"
-          file "dist/canwire-${{ matrix.arch }}"
-          ! readelf -l "dist/canwire-${{ matrix.arch }}" | grep -q INTERP
-          readelf -S "dist/canwire-${{ matrix.arch }}" | grep -q '\.dep-v0'
-          (cd dist && sha256sum "canwire-${{ matrix.arch }}" > "canwire-${{ matrix.arch }}.sha256")
+          cp "target/${{ matrix.target }}/release/canwire" "dist/canwire"
+          file dist/canwire
+          ! readelf -l dist/canwire | grep -q INTERP
+          readelf -S dist/canwire | grep -q '\.dep-v0'
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
@@ -126,13 +125,16 @@ jobs:
         uses: actions/download-artifact@v7
         with:
           pattern: canwire-linux-*
-          merge-multiple: true
           path: dist
       - name: Verify artifacts and publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          (cd dist && sha256sum -c canwire-linux-x86-64.sha256 canwire-linux-arm64.sha256)
+          for arch in linux-x86-64 linux-arm64; do
+            artifact_dir="dist/canwire-${arch}"
+            cp "$artifact_dir/canwire" "dist/canwire-${arch}"
+          done
+          (cd dist && sha256sum canwire-linux-x86-64 canwire-linux-arm64 > SHA256SUMS)
           extra_flags=()
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             extra_flags+=(--prerelease)
@@ -142,7 +144,6 @@ jobs:
             --generate-notes \
             "${extra_flags[@]}" \
             dist/canwire-linux-x86-64 \
-            dist/canwire-linux-x86-64.sha256 \
             dist/canwire-linux-arm64 \
-            dist/canwire-linux-arm64.sha256 \
+            dist/SHA256SUMS \
             contrib/canwire@.service
