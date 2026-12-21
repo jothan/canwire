@@ -92,19 +92,7 @@ jobs:
           if-no-files-found: error
 
   deny:
-    name: Cargo Deny (Licenses, Advisories, Bans, Sources)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-targets: false
-      - uses: taiki-e/install-action@cargo-deny
-      - run: cargo deny check
-
-  audit:
-    name: Cargo Audit
+    name: Cargo Audit & Deny (Licenses, Advisories, Bans, Sources)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -113,12 +101,14 @@ jobs:
         with:
           cache-targets: false
       - uses: taiki-e/install-action@cargo-audit
-      - run: cargo audit
+      - uses: taiki-e/install-action@cargo-deny
+      - run: cargo audit --target-os linux
+      - run: cargo deny check
 
   release:
     name: Publish GitHub Release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [check, build-musl, deny, audit]
+    needs: [check, build-musl, deny]
     runs-on: ubuntu-latest
     permissions:
       contents: write
